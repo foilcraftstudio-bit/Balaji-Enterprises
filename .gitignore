@@ -1,0 +1,11 @@
+node_modules/
+dist/
+data/
+backups/
+import/*.xlsx
+import/*.xls
+import/*.csv
+*.log
+.DS_Store
+Thumbs.db
+.env*
