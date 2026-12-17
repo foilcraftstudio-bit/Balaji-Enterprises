@@ -1,10 +1,16 @@
-import { useEffect, useState } from 'react';
-import { History, Pencil, Plus, Trash2 } from 'lucide-react';
-import { ExportButtons } from '../components/ExportButtons.tsx';
+import { useEffect, useMemo, useState } from 'react';
+import { Download, History, Pencil, Plus, RotateCcw, Trash2 } from 'lucide-react';
 import { Modal } from '../components/Modal.tsx';
 import type { Purchase, UserRole, Vendor } from '../types.ts';
 import { apiFetch } from '../utils/api.ts';
 import { formatDDMMYYYY, formatINR, todayISO } from '../utils/format.ts';
+import {
+  computePurchasesTotals,
+  DATE_PRESETS,
+  detectDatePreset,
+  filterPurchases,
+  getDatePresetRange,
+} from '../utils/listFilters.ts';
 
 const CATEGORIES = ['Paper', 'Foil', 'Ink', 'Plates', 'Job Work', 'Other'];
 
@@ -17,6 +23,11 @@ export function PurchasesPage({
 }) {
   const [rows, setRows] = useState<Purchase[]>([]);
   const [vendors, setVendors] = useState<Vendor[]>([]);
+  const [dataLoaded, setDataLoaded] = useState(false);
+  const [fromDate, setFromDate] = useState('');
+  const [toDate, setToDate] = useState('');
+  const [paymentStatusFilter, setPaymentStatusFilter] = useState<'all' | 'Paid' | 'Unpaid'>('all');
+  const [exporting, setExporting] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [editId, setEditId] = useState<number | null>(null);
   const [error, setError] = useState('');
@@ -42,6 +53,7 @@ export function PurchasesPage({
     ]).then(([p, v]) => {
       setRows(p);
       setVendors(v);
+      setDataLoaded(true);
     });
 
   useEffect(() => {
@@ -120,18 +132,184 @@ export function PurchasesPage({
     await load();
   };
 
+  const today = todayISO();
+  const activePreset = useMemo(
+    () => detectDatePreset(fromDate, toDate, today),
+    [fromDate, toDate, today]
+  );
+  const hasActiveFilters = Boolean(fromDate || toDate || paymentStatusFilter !== 'all');
+
+  const clearFilters = () => {
+    setFromDate('');
+    setToDate('');
+    setPaymentStatusFilter('all');
+  };
+
+  const filtered = useMemo(
+    () =>
+      filterPurchases(
+        rows,
+        { fromDate, toDate, paymentStatus: paymentStatusFilter },
+        dataLoaded ? vendors : undefined
+      ),
+    [rows, fromDate, toDate, paymentStatusFilter, dataLoaded, vendors]
+  );
+
+  const totals = useMemo(() => computePurchasesTotals(filtered), [filtered]);
+
+  const handleExportCsv = async () => {
+    setExporting(true);
+    try {
+      const { exportFilteredPurchasesCsv } = await import('../utils/listExport.ts');
+      exportFilteredPurchasesCsv(filtered);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleExportExcel = async () => {
+    setExporting(true);
+    try {
+      const { exportFilteredPurchasesExcel } = await import('../utils/listExport.ts');
+      await exportFilteredPurchasesExcel(filtered);
+    } finally {
+      setExporting(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="text-xs text-slate-600">
-          Bills: <strong className="text-slate-900">{rows.length}</strong> · Total Purchases:{' '}
-          <strong className="text-slate-900 font-mono">{formatINR(rows.reduce((s, r) => s + r.total, 0))}</strong>
+          Showing <strong className="text-slate-900">{totals.count}</strong> bill(s)
         </div>
-        <div className="flex items-center gap-2">
-          <ExportButtons module="purchases" role={role} />
+        <div className="flex flex-wrap items-center gap-2">
+          {role === 'Admin' && (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={() => void handleExportCsv()}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5" /> CSV
+              </button>
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={() => void handleExportExcel()}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50"
+              >
+                <Download className="w-3.5 h-3.5" /> Excel
+              </button>
+            </div>
+          )}
           <button type="button" onClick={openCreate} className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium text-white bg-indigo-700 rounded-lg hover:bg-indigo-800">
             <Plus className="w-4 h-4" /> Add Purchase
           </button>
+        </div>
+      </div>
+
+      {/* Date & Status Filters */}
+      <div className="bg-white border border-slate-200 rounded-xl p-3 sm:p-4 space-y-3 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {DATE_PRESETS.map((p) => {
+              const isSelected = activePreset === p.key;
+              return (
+                <button
+                  key={p.key}
+                  type="button"
+                  onClick={() => {
+                    const range = getDatePresetRange(p.key, today);
+                    setFromDate(range.fromDate);
+                    setToDate(range.toDate);
+                  }}
+                  className={`px-2.5 py-1 rounded-lg font-medium border transition-colors ${
+                    isSelected
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  {p.label}
+                </button>
+              );
+            })}
+          </div>
+
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={clearFilters}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+            >
+              <RotateCcw className="w-3.5 h-3.5" /> Clear filters
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
+          <div>
+            <label className="block text-[11px] font-medium text-slate-600 mb-1">
+              From Date {fromDate ? `(${formatDDMMYYYY(fromDate)})` : ''}
+            </label>
+            <input
+              type="date"
+              value={fromDate}
+              onChange={(e) => setFromDate(e.target.value)}
+              aria-label="Purchase From Date"
+              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] font-medium text-slate-600 mb-1">
+              To Date {toDate ? `(${formatDDMMYYYY(toDate)})` : ''}
+            </label>
+            <input
+              type="date"
+              value={toDate}
+              onChange={(e) => setToDate(e.target.value)}
+              aria-label="Purchase To Date"
+              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] font-medium text-slate-600 mb-1">Payment Status</label>
+            <select
+              value={paymentStatusFilter}
+              onChange={(e) => setPaymentStatusFilter(e.target.value as 'all' | 'Paid' | 'Unpaid')}
+              aria-label="Payment Status Filter"
+              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+            >
+              <option value="all">All</option>
+              <option value="Unpaid">Unpaid</option>
+              <option value="Paid">Paid</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      {/* Totals Bar */}
+      <div className="bg-white border border-slate-200 rounded-xl p-3 grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+        <div>
+          <div className="text-[11px] text-slate-500">Filtered Bills</div>
+          <div className="text-sm font-bold font-mono text-slate-900 mt-0.5">{totals.count}</div>
+        </div>
+        <div>
+          <div className="text-[11px] text-slate-500">Total (Before GST)</div>
+          <div className="text-sm font-bold font-mono text-slate-900 mt-0.5">{formatINR(totals.amountBeforeGst)}</div>
+        </div>
+        <div>
+          <div className="text-[11px] text-slate-500">Total GST</div>
+          <div className="text-sm font-bold font-mono text-slate-900 mt-0.5">{formatINR(totals.gstAmount)}</div>
+        </div>
+        <div>
+          <div className="text-[11px] text-slate-500">Grand Total</div>
+          <div className="text-sm font-bold font-mono text-indigo-700 mt-0.5">{formatINR(totals.grandTotal)}</div>
+        </div>
+        <div className="col-span-2 sm:col-span-1">
+          <div className="text-[11px] text-slate-500">Unpaid Balance</div>
+          <div className="text-sm font-bold font-mono text-rose-700 mt-0.5">{formatINR(totals.unpaidBalance)}</div>
         </div>
       </div>
 
@@ -150,7 +328,7 @@ export function PurchasesPage({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {rows.map((p) => (
+              {filtered.map((p) => (
                 <tr key={p.id} className="hover:bg-slate-50">
                   <td className="px-4 py-3">
                     <div className="font-mono font-semibold text-slate-900">{p.bill_no || `#${p.id}`}</div>
@@ -185,6 +363,13 @@ export function PurchasesPage({
                   </td>
                 </tr>
               ))}
+              {filtered.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                    No purchase bills match the selected filters.
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>

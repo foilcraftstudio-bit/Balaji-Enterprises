@@ -1,6 +1,6 @@
 # Project Status — Murugan Enterprise CRM
 
-Last updated: 2026-12-16
+Last updated: 2026-12-17
 
 ## Done
 - [x] SQLite database (`./data/crm.db`) with automatic audit triggers (`INSERT`, `UPDATE`, `SOFT DELETE`, `RESTORE`)
@@ -20,12 +20,14 @@ Last updated: 2026-12-16
 - [x] UI Upgrade Item 2: Top-bar Global Search (`GlobalSearch.tsx` — customer name, job no., phone, grouped results, no trash items) + `+ New Job` quick button (`JobFormModal.tsx`), responsive on mobile
 - [x] UI Upgrade Item 3: Customer 360 page (`Customer360Page.tsx` — contact details, GSTIN, summary cards, jobs with empty state, receipts, follow-ups, change history timeline, Edit / `+ New Job` / `+ Follow-up` buttons, `#customers/<id>` hash routing)
 - [x] UI Upgrade Item 4: Job Detail page (`#jobs/<id>`, `JobDetailPage.tsx`), printable A4 Job Ticket (no prices), printable A4 GST Invoice (`Balaji Enterprises`, FY `INV/YY-YY/0001` assigned on first Print Invoice click and Admin-locked, CGST+SGST vs IGST via Place of Supply, amount in Indian words, CA note), Admin Business & GST Invoice Settings (`settings` table, `GET/PUT /api/settings`), and idempotent `pre-item4` migration backup (`backups/crm-pre-item4-2026-12-16.db`)
+- [x] UI Upgrade Item 5: Admin-only read-only **Reports** page (`#reports`, `ReportsPage.tsx`, `src/utils/reports.ts`, `src/utils/reportExport.ts`) with Monthly P&L (FY Apr–Mar & single month, Quotes excluded), GST Summary (CGST/SGST/IGST & `"Summary for reference, not a GST return"`), Customer Receivables Ageing (clicks to Customer 360), Vendor Payables Ageing (clicks to `#vendors/<id>` in `VendorsPage.tsx`), Admin-only `.xlsx` exports, plain-language calculation notes, empty states, and Item 5 tests (using existing endpoints only; no server/schema/trigger changes)
+- [x] UI Upgrade Item 5b: Date filters (`This month`, `Last month`, `This financial year`, `All time`, custom From/To), Job Date / Delivery Date switch, Status & `Hide Quote jobs` filters, live Totals bars, and Admin-only filtered CSV/Excel exports on **Job Orders** (`JobsPage.tsx`, shared across Board & Table) and **Purchases** (`PurchasesPage.tsx`), backed by `src/utils/listFilters.ts`, `src/utils/listExport.ts`, and Item 5b tests (no server/schema/trigger changes)
 
 ## In Progress
 - [ ] User's master Excel workbook import (waiting for `.xlsx` file to be placed in `./import/`)
 
 ## Pending
-- [ ] UI Upgrade Items 5–6 (awaiting approval after Item 4 verification: Reports + Ageing, UI Polish + Dark Mode)
+- [ ] UI Upgrade Item 6 (awaiting approval after Item 5b verification: UI Polish + Dark Mode)
 - [ ] Initialize Git repository (`git init` + initial commit) once Git is installed on the PC
 
 ## Known Bugs / Notes

@@ -2,6 +2,37 @@
 
 All notable changes for **Murugan Enterprise CRM** are recorded here.
 
+## [1.5.1] - 2026-12-17
+
+### Frontend Upgrade — Item 5b: Date Filters, Totals & Filtered Exports on Job Orders and Purchases
+- **Shared Filter, Totals & Filtered Export Utilities (`src/utils/listFilters.ts`, `src/utils/listExport.ts`)**:
+  - Added date range presets (**This month**, **Last month**, **This financial year** Apr–Mar, **All time**), Job Orders / Purchases filtering excluding soft-deleted records, live totals computation, and client-side filtered CSV / Excel (`.xlsx`) generators with `DD-MM-YYYY` dates and `₹` lakh/crore grouping.
+- **Job Orders (`src/pages/JobsPage.tsx`)**:
+  - Added **From Date** / **To Date** pickers with quick preset buttons, **Job Date / Delivery Date** filter selector, **Status** dropdown (`All`, `Quote`, `In Production`, `Ready`, `Delivered`, `Paid`), **"Hide Quote jobs"** checkbox, and **"Clear filters"** reset button—persisting across **Board** and **Table** view switches.
+  - Added live **Totals bar** above the Board/Table showing Filtered Jobs count, Amount (Before GST), Total GST, Grand Total, and Balance Due.
+  - Updated Admin-only **CSV** and **Excel** exports to export only the currently filtered job rows.
+- **Purchases (`src/pages/PurchasesPage.tsx`)**:
+  - Added **From Date** / **To Date** pickers with the same quick preset buttons, **Paid / Unpaid** status dropdown, **"Clear filters"** button, live **Totals bar** (Filtered Bills, Total Before GST, Total GST, Grand Total, Unpaid Balance), and Admin-only filtered CSV / Excel exports.
+- **Tests (`tests/crm.test.ts`)**:
+  - Added Item 5b test verifying date presets, Job Date vs Delivery Date filtering, `Hide Quote jobs` and soft-delete exclusion in totals, Purchases filtering/totals, and filtered CSV/Excel exports.
+
+## [1.5.0] - 2026-12-17
+
+### Frontend Upgrade — Item 5: Admin-Only Reports & Ageing Page
+- **Reports Page (`src/pages/ReportsPage.tsx`, `src/utils/reports.ts`, `src/App.tsx`, `src/types.ts`)**:
+  - Added read-only **Reports** page (`#reports`, visible to **Admin** only) powered strictly by existing read-only endpoints (`GET /api/jobs`, `GET /api/customers`, `GET /api/purchases`, `GET /api/vendors`, `GET /api/settings`) with zero changes to server logic, tables, or audit triggers.
+  - **Monthly P&L**: Supports **Financial Year (April–March)** and **Single Month** selection; computes Sales (before GST, excluding `Quote` jobs), Purchases (before GST), Gross Profit, and a month-by-month breakdown table with totals and empty state.
+  - **GST Summary**: For a chosen month, displays GST collected on sales split into **CGST**, **SGST** (intra-state), and **IGST** (inter-state), GST paid on purchases, and the net difference, clearly labelled **"Summary for reference, not a GST return"**.
+  - **Customer Receivables Ageing**: Per-customer unpaid job balances (excluding `Quote` jobs) split into `0–30`, `31–60`, `61–90`, and `90+` days counted from Delivery Date (or Job Date if blank) with a Total row; clicking any customer opens their **Customer 360** page (`#customers/<id>`).
+  - **Vendor Payables Ageing**: Per-vendor unpaid purchase bill balances (`Bill Total − Linked Payments` on `Unpaid` bills) split into `0–30`, `31–60`, `61–90`, and `90+` days counted from Bill Date with a Total row; clicking any vendor opens that vendor (`#vendors/<id>`).
+  - Excluded soft-deleted records across every figure, added plain-language calculation notes under each report heading, added empty states for zero-data periods, and wrapped tables in sideways-scrollable containers (`overflow-x-auto`) for mobile phone widths.
+- **Vendor Detail Navigation (`src/pages/VendorsPage.tsx`, `src/App.tsx`)**:
+  - Added `#vendors/<id>` hash routing and Vendor Detail view (contact/GSTIN summary, purchase bills, payments, Edit, History, and Admin Delete) so clicking a vendor in Reports or Vendors opens that vendor directly and persists on refresh.
+- **Excel Export & Formatting (`src/utils/reportExport.ts`)**:
+  - Added Admin-only **Export Excel** (`.xlsx`) buttons for all four reports using `exceljs` with `₹` Indian lakh/crore number formatting and `DD-MM-YYYY` dates.
+- **Tests (`tests/crm.test.ts`)**:
+  - Added Item 5 verification tests against a small known dataset checking Monthly P&L, GST Summary (CGST/SGST/IGST), Customer Receivables Ageing (including `delivery_date` -> `job_date` fallback), Vendor Payables Ageing, Quote job exclusion, soft-delete exclusion, and Excel workbook generation.
+
 ## [1.4.0] - 2026-12-16
 
 ### Frontend & Approved Backend Upgrade — Item 4: Job Detail Page, Printable Job Ticket & GST Invoice

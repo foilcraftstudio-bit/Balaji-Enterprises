@@ -177,6 +177,7 @@ export type PageKey =
   | 'purchases'
   | 'vendor-payments'
   | 'follow-ups'
+  | 'reports'
   | 'activity'
   | 'trash'
   | 'import'

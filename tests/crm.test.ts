@@ -10,6 +10,31 @@ import { createApp } from '../server/app.ts';
 import { listBackups, pruneOldBackups, runDailyBackup } from '../server/backup.ts';
 import { closeDb, getDb, initSchema } from '../server/db.ts';
 import { seedDatabase } from '../server/seed.ts';
+import {
+  buildFilteredJobsCsv,
+  buildFilteredJobsWorkbook,
+  buildFilteredPurchasesCsv,
+  buildFilteredPurchasesWorkbook,
+} from '../src/utils/listExport.ts';
+import {
+  computeJobsTotals,
+  computePurchasesTotals,
+  filterJobs,
+  filterPurchases,
+  getDatePresetRange,
+} from '../src/utils/listFilters.ts';
+import {
+  buildCustomerAgeingWorkbook,
+  buildGstSummaryWorkbook,
+  buildMonthlyPnLWorkbook,
+  buildVendorAgeingWorkbook,
+} from '../src/utils/reportExport.ts';
+import {
+  computeCustomerReceivablesAgeing,
+  computeGstSummary,
+  computeMonthlyPnL,
+  computeVendorPayablesAgeing,
+} from '../src/utils/reports.ts';
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'murugan-crm-test-'));
 const testDbPath = path.join(tmpRoot, 'data', 'crm.db');
@@ -534,5 +559,684 @@ describe('Murugan Enterprise CRM — Full 4-Phase Verification', () => {
       process.env.CRM_BACKUPS_DIR = prevBackupsEnv;
       fs.rmSync(legacyRoot, { recursive: true, force: true });
     }
+  });
+
+  test('Item 5: Reports calculations (P&L, GST Summary, Receivables & Payables Ageing, Quote & soft-delete exclusion, Excel export)', async () => {
+    // Reset transactional data in test DB to a clean small known dataset
+    const db = getDb();
+    db.exec(`
+      DELETE FROM follow_ups;
+      DELETE FROM vendor_payments;
+      DELETE FROM purchases;
+      DELETE FROM vendors;
+      DELETE FROM customer_receipts;
+      DELETE FROM job_orders;
+      DELETE FROM customers;
+    `);
+
+    await apiJson('/api/settings', adminCookie, {
+      method: 'PUT',
+      body: JSON.stringify({ business_name: 'Balaji Enterprises', state_code: '27' }),
+    });
+
+    // Customers
+    const cAlpha = await apiJson('/api/customers', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Alpha Print', gstin: '27AAACA1111A1Z5', status: 'Active' }),
+    });
+    const cBeta = await apiJson('/api/customers', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Beta Packaging', gstin: '24AAACB2222B1Z5', status: 'Active' }),
+    });
+    const cDeleted = await apiJson('/api/customers', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'SoftDeleted Customer', gstin: '27AAACS3333C1Z5', status: 'Active' }),
+    });
+
+    // Jobs (asOfDate = 2026-12-17)
+    // 1. Alpha Job 1: 10,000 + 1,800 GST = 11,800 (Nov 2026, delivery 2026-11-15 -> 32 days -> 31-60 bucket), paid 4,000 -> due 7,800
+    const jAlpha1 = await apiJson('/api/jobs', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        customer_id: cAlpha.body.id,
+        job_date: '2026-11-10',
+        delivery_date: '2026-11-15',
+        description: 'Alpha Nov Job',
+        quantity: 100,
+        rate: 100,
+        gst_percent: 18,
+        place_of_supply: '27',
+        status: 'Delivered',
+      }),
+    });
+    await apiJson('/api/receipts', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({ job_id: jAlpha1.body.id, amount: 4000, receipt_date: '2026-11-20', mode: 'UPI' }),
+    });
+
+    // 2. Alpha Job 2: 5,000 + 900 GST = 5,900 (Dec 2026, delivery 2026-12-05 -> 12 days -> 0-30 bucket), due 5,900
+    await apiJson('/api/jobs', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        customer_id: cAlpha.body.id,
+        job_date: '2026-12-05',
+        delivery_date: '2026-12-05',
+        description: 'Alpha Dec Job',
+        quantity: 50,
+        rate: 100,
+        gst_percent: 18,
+        place_of_supply: '27',
+        status: 'In Production',
+      }),
+    });
+
+    // 3. Alpha Job 4: 2,000 + 240 GST = 2,240 (Oct 2026, delivery 2026-10-05 -> 73 days -> 61-90 bucket), due 2,240
+    await apiJson('/api/jobs', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        customer_id: cAlpha.body.id,
+        job_date: '2026-10-01',
+        delivery_date: '2026-10-05',
+        description: 'Alpha Oct Job',
+        quantity: 10,
+        rate: 200,
+        gst_percent: 12,
+        place_of_supply: '27',
+        status: 'Delivered',
+      }),
+    });
+
+    // 4. Beta Job 1: 20,000 + 3,600 IGST = 23,600 (Sep 2026, delivery 2026-09-10 -> 98 days -> 90+ bucket), paid 3,600 -> due 20,000
+    const jBeta1 = await apiJson('/api/jobs', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        customer_id: cBeta.body.id,
+        job_date: '2026-09-01',
+        delivery_date: '2026-09-10',
+        description: 'Beta Sep Inter-state Job',
+        quantity: 200,
+        rate: 100,
+        gst_percent: 18,
+        place_of_supply: '24',
+        status: 'Ready',
+      }),
+    });
+    await apiJson('/api/receipts', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({ job_id: jBeta1.body.id, amount: 3600, receipt_date: '2026-09-15', mode: 'Bank' }),
+    });
+
+    // 5. Quote Job (MUST NOT BE COUNTED in P&L, GST, or Receivables Ageing!)
+    await apiJson('/api/jobs', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        customer_id: cBeta.body.id,
+        job_date: '2026-12-10',
+        delivery_date: '2026-12-12',
+        description: 'Large Quote Must Exclude',
+        quantity: 1000,
+        rate: 100,
+        gst_percent: 18,
+        place_of_supply: '24',
+        status: 'Quote',
+      }),
+    });
+
+    // 6. Soft-deleted job (MUST NOT BE COUNTED)
+    const jDeleted = await apiJson('/api/jobs', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        customer_id: cAlpha.body.id,
+        job_date: '2026-12-01',
+        delivery_date: '2026-12-02',
+        description: 'Soft Deleted Job',
+        quantity: 10,
+        rate: 1000,
+        gst_percent: 18,
+        status: 'Delivered',
+      }),
+    });
+    await apiJson(`/api/jobs/${jDeleted.body.id}`, adminCookie, { method: 'DELETE' });
+
+    // 7. Job under soft-deleted customer (MUST NOT BE COUNTED)
+    await apiJson('/api/jobs', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        customer_id: cDeleted.body.id,
+        job_date: '2026-12-02',
+        delivery_date: '2026-12-03',
+        description: 'Job of Soft Deleted Customer',
+        quantity: 5,
+        rate: 1000,
+        gst_percent: 18,
+        status: 'Delivered',
+      }),
+    });
+    await apiJson(`/api/customers/${cDeleted.body.id}`, adminCookie, { method: 'DELETE' });
+
+    // Vendors & Purchases
+    const vPaper = await apiJson('/api/vendors', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Paper Supplier', category: 'Paper' }),
+    });
+    const vFoil = await apiJson('/api/vendors', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Foil Supplier', category: 'Foil' }),
+    });
+
+    // Purchase 1: Dec 2026, 8,000 + 960 GST = 8,960, Unpaid (16 days -> 0-30 bucket), part payment 1,960 -> due 7,000
+    const pPaperUnpaid = await apiJson('/api/purchases', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        vendor_id: vPaper.body.id,
+        purchase_date: '2026-12-01',
+        item: 'Ivory Board',
+        quantity: 8,
+        rate: 1000,
+        gst_percent: 12,
+        bill_no: 'PAP-01',
+        payment_status: 'Unpaid',
+      }),
+    });
+    await apiJson('/api/vendor-payments', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        vendor_id: vPaper.body.id,
+        purchase_id: pPaperUnpaid.body.id,
+        amount: 1960,
+        payment_date: '2026-12-05',
+        mode: 'Bank',
+      }),
+    });
+
+    // Purchase 2: Oct 2026, 4,000 + 720 GST = 4,720, Paid (excluded from payables ageing, included in P&L)
+    await apiJson('/api/purchases', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        vendor_id: vPaper.body.id,
+        purchase_date: '2026-10-10',
+        item: 'Art Card',
+        quantity: 4,
+        rate: 1000,
+        gst_percent: 18,
+        bill_no: 'PAP-02',
+        payment_status: 'Paid',
+      }),
+    });
+
+    // Purchase 3: Sep 2026, 10,000 + 1,800 GST = 11,800, Unpaid (107 days -> 90+ bucket)
+    await apiJson('/api/purchases', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        vendor_id: vFoil.body.id,
+        purchase_date: '2026-09-01',
+        item: 'Gold Foil Rolls',
+        quantity: 10,
+        rate: 1000,
+        gst_percent: 18,
+        bill_no: 'FOIL-01',
+        payment_status: 'Unpaid',
+      }),
+    });
+
+    // Purchase 4: Soft-deleted purchase (MUST NOT BE COUNTED)
+    const pDeleted = await apiJson('/api/purchases', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        vendor_id: vFoil.body.id,
+        purchase_date: '2026-12-03',
+        item: 'Deleted Foil',
+        quantity: 3,
+        rate: 1000,
+        gst_percent: 18,
+        bill_no: 'FOIL-DEL',
+        payment_status: 'Unpaid',
+      }),
+    });
+    await apiJson(`/api/purchases/${pDeleted.body.id}`, adminCookie, { method: 'DELETE' });
+
+    // Fetch via existing read-only endpoints (same endpoints ReportsPage uses)
+    const [jobsRes, custsRes, purchasesRes, vendorsRes, settingsRes] = await Promise.all([
+      apiJson('/api/jobs', adminCookie),
+      apiJson('/api/customers', adminCookie),
+      apiJson('/api/purchases', adminCookie),
+      apiJson('/api/vendors', adminCookie),
+      apiJson('/api/settings', adminCookie),
+    ]);
+
+    // 1. Monthly P&L (FY 2026-27)
+    const pnlFy = computeMonthlyPnL({
+      jobs: jobsRes.body,
+      purchases: purchasesRes.body,
+      customers: custsRes.body,
+      vendors: vendorsRes.body,
+      mode: 'fy',
+      periodKey: '2026-27',
+    });
+    assert.equal(pnlFy.hasData, true);
+    assert.equal(pnlFy.totalJobs, 4); // excludes Quote, soft-deleted job, soft-deleted customer's job
+    assert.equal(pnlFy.totalPurchases, 3); // excludes soft-deleted purchase
+    assert.equal(pnlFy.totalSalesBeforeGst, 37000);
+    assert.equal(pnlFy.totalPurchasesBeforeGst, 22000);
+    assert.equal(pnlFy.totalGrossProfit, 15000);
+
+    const decRow = pnlFy.rows.find((r) => r.month === '2026-12');
+    assert.ok(decRow);
+    assert.equal(decRow.salesBeforeGst, 5000); // Quote 100,000 must NOT be counted
+    assert.equal(decRow.purchasesBeforeGst, 8000);
+    assert.equal(decRow.grossProfit, -3000);
+
+    // Monthly P&L empty period check
+    const pnlEmpty = computeMonthlyPnL({
+      jobs: jobsRes.body,
+      purchases: purchasesRes.body,
+      customers: custsRes.body,
+      vendors: vendorsRes.body,
+      mode: 'month',
+      periodKey: '2025-05',
+    });
+    assert.equal(pnlEmpty.hasData, false);
+    assert.equal(pnlEmpty.totalSalesBeforeGst, 0);
+
+    // 2. GST Summary (Dec 2026 intra-state, Sep 2026 inter-state)
+    const gstDec = computeGstSummary({
+      jobs: jobsRes.body,
+      purchases: purchasesRes.body,
+      customers: custsRes.body,
+      vendors: vendorsRes.body,
+      settings: settingsRes.body,
+      month: '2026-12',
+    });
+    assert.equal(gstDec.hasData, true);
+    assert.equal(gstDec.cgstCollected, 450);
+    assert.equal(gstDec.sgstCollected, 450);
+    assert.equal(gstDec.igstCollected, 0);
+    assert.equal(gstDec.totalGstCollected, 900); // Quote's 18,000 GST must NOT be counted
+    assert.equal(gstDec.gstPaidOnPurchases, 960);
+    assert.equal(gstDec.netGstDifference, -60);
+
+    const gstSep = computeGstSummary({
+      jobs: jobsRes.body,
+      purchases: purchasesRes.body,
+      customers: custsRes.body,
+      vendors: vendorsRes.body,
+      settings: settingsRes.body,
+      month: '2026-09',
+    });
+    assert.equal(gstSep.cgstCollected, 0);
+    assert.equal(gstSep.sgstCollected, 0);
+    assert.equal(gstSep.igstCollected, 3600);
+    assert.equal(gstSep.gstPaidOnPurchases, 1800);
+    assert.equal(gstSep.netGstDifference, 1800);
+
+    // 3. Customer Receivables Ageing (asOfDate = 2026-12-17)
+    const recAgeing = computeCustomerReceivablesAgeing({
+      jobs: jobsRes.body,
+      customers: custsRes.body,
+      asOfDate: '2026-12-17',
+    });
+    assert.equal(recAgeing.rows.length, 2);
+    const alphaRow = recAgeing.rows.find((r) => r.customerId === cAlpha.body.id)!;
+    assert.equal(alphaRow.bucket0to30, 5900);
+    assert.equal(alphaRow.bucket31to60, 7800);
+    assert.equal(alphaRow.bucket61to90, 2240);
+    assert.equal(alphaRow.bucket90Plus, 0);
+    assert.equal(alphaRow.totalDue, 15940);
+
+    const betaRow = recAgeing.rows.find((r) => r.customerId === cBeta.body.id)!;
+    assert.equal(betaRow.bucket90Plus, 20000);
+    assert.equal(betaRow.totalDue, 20000); // Quote 118,000 must NOT be counted
+
+    assert.equal(recAgeing.totals.bucket0to30, 5900);
+    assert.equal(recAgeing.totals.bucket31to60, 7800);
+    assert.equal(recAgeing.totals.bucket61to90, 2240);
+    assert.equal(recAgeing.totals.bucket90Plus, 20000);
+    assert.equal(recAgeing.totals.totalDue, 35940);
+
+    // Fallback check: when delivery_date is blank, count days from job_date
+    const fallbackAgeing = computeCustomerReceivablesAgeing({
+      customers: [custsRes.body.find((c: any) => c.id === cAlpha.body.id)],
+      jobs: [
+        {
+          ...jobsRes.body[0],
+          customer_id: cAlpha.body.id,
+          job_date: '2026-11-01', // 46 days before 2026-12-17 -> 31-60 bucket
+          delivery_date: '',
+          total: 1000,
+          amount_paid: 0,
+          balance_due: 1000,
+          status: 'Delivered',
+        },
+      ],
+      asOfDate: '2026-12-17',
+    });
+    assert.equal(fallbackAgeing.totals.bucket31to60, 1000);
+
+    // 4. Vendor Payables Ageing (asOfDate = 2026-12-17)
+    const payAgeing = computeVendorPayablesAgeing({
+      purchases: purchasesRes.body,
+      vendors: vendorsRes.body,
+      asOfDate: '2026-12-17',
+    });
+    assert.equal(payAgeing.rows.length, 2);
+    const paperRow = payAgeing.rows.find((r) => r.vendorId === vPaper.body.id)!;
+    assert.equal(paperRow.bucket0to30, 7000);
+    assert.equal(paperRow.totalDue, 7000);
+    const foilRow = payAgeing.rows.find((r) => r.vendorId === vFoil.body.id)!;
+    assert.equal(foilRow.bucket90Plus, 11800);
+    assert.equal(foilRow.totalDue, 11800);
+    assert.equal(payAgeing.totals.totalDue, 18800);
+
+    // 5. Excel Export workbooks verification (load back via ExcelJS)
+    const pnlXlsx = await buildMonthlyPnLWorkbook(pnlFy, 'Balaji Enterprises');
+    const gstXlsx = await buildGstSummaryWorkbook(gstDec, 'Balaji Enterprises');
+    const recXlsx = await buildCustomerAgeingWorkbook(recAgeing, 'Balaji Enterprises');
+    const payXlsx = await buildVendorAgeingWorkbook(payAgeing, 'Balaji Enterprises');
+
+    for (const [bytes, sheetName] of [
+      [pnlXlsx, 'Monthly P&L'],
+      [gstXlsx, 'GST Summary'],
+      [recXlsx, 'Receivables Ageing'],
+      [payXlsx, 'Payables Ageing'],
+    ] as const) {
+      const wb = new ExcelJS.Workbook();
+      await wb.xlsx.load(Buffer.from(bytes) as any);
+      const ws = wb.getWorksheet(sheetName);
+      assert.ok(ws, `Expected worksheet ${sheetName}`);
+      assert.match(String(ws.getCell('A1').value), /Balaji Enterprises/);
+    }
+
+    const gstWb = new ExcelJS.Workbook();
+    await gstWb.xlsx.load(Buffer.from(gstXlsx) as any);
+    const gstWs = gstWb.getWorksheet('GST Summary')!;
+    assert.match(String(gstWs.getCell('A2').value), /Summary for reference, not a GST return/);
+  });
+
+  test('Item 5b: Job Orders & Purchases date/status/Hide Quote filters, totals, soft-delete exclusion & filtered exports', async () => {
+    // Date presets sanity checks (including Jan boundary)
+    assert.deepEqual(getDatePresetRange('this_month', '2026-12-17'), {
+      fromDate: '2026-12-01',
+      toDate: '2026-12-31',
+    });
+    assert.deepEqual(getDatePresetRange('last_month', '2026-12-17'), {
+      fromDate: '2026-11-01',
+      toDate: '2026-11-30',
+    });
+    assert.deepEqual(getDatePresetRange('last_month', '2026-01-10'), {
+      fromDate: '2025-12-01',
+      toDate: '2025-12-31',
+    });
+    assert.deepEqual(getDatePresetRange('this_fy', '2026-12-17'), {
+      fromDate: '2026-04-01',
+      toDate: '2027-03-31',
+    });
+    assert.deepEqual(getDatePresetRange('this_fy', '2026-02-10'), {
+      fromDate: '2025-04-01',
+      toDate: '2026-03-31',
+    });
+    assert.deepEqual(getDatePresetRange('all_time', '2026-12-17'), {
+      fromDate: '',
+      toDate: '',
+    });
+
+    // Reset transactional data to a clean small known dataset
+    const db = getDb();
+    db.exec(`
+      DELETE FROM follow_ups;
+      DELETE FROM vendor_payments;
+      DELETE FROM purchases;
+      DELETE FROM vendors;
+      DELETE FROM customer_receipts;
+      DELETE FROM job_orders;
+      DELETE FROM customers;
+    `);
+
+    const cust = await apiJson('/api/customers', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Filter Test Customer', gstin: '27AAACF1111A1Z5', status: 'Active' }),
+    });
+
+    // Job 1: Dec job date, Dec delivery date, Delivered -> 5,000 + 900 = 5,900
+    await apiJson('/api/jobs', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        customer_id: cust.body.id,
+        job_date: '2026-12-05',
+        delivery_date: '2026-12-10',
+        description: 'Dec Delivered Job',
+        quantity: 50,
+        rate: 100,
+        gst_percent: 18,
+        status: 'Delivered',
+      }),
+    });
+
+    // Job 2: Nov job date, Dec delivery date, In Production -> 10,000 + 1,800 = 11,800, paid 4,000 -> due 7,800
+    const jNov = await apiJson('/api/jobs', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        customer_id: cust.body.id,
+        job_date: '2026-11-15',
+        delivery_date: '2026-12-15',
+        description: 'Nov Job Dec Delivery',
+        quantity: 100,
+        rate: 100,
+        gst_percent: 18,
+        status: 'In Production',
+      }),
+    });
+    await apiJson('/api/receipts', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({ job_id: jNov.body.id, amount: 4000, receipt_date: '2026-11-20', mode: 'UPI' }),
+    });
+
+    // Job 3: Quote job -> 100,000 + 18,000 = 118,000 (MUST NOT be counted when Hide Quote is on)
+    await apiJson('/api/jobs', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        customer_id: cust.body.id,
+        job_date: '2026-12-10',
+        delivery_date: '2026-12-12',
+        description: 'Big Quote Job',
+        quantity: 1000,
+        rate: 100,
+        gst_percent: 18,
+        status: 'Quote',
+      }),
+    });
+
+    // Job 4: Soft-deleted job -> 10,000 + 1,800 = 11,800 (MUST NEVER be counted)
+    const jDel = await apiJson('/api/jobs', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        customer_id: cust.body.id,
+        job_date: '2026-12-01',
+        delivery_date: '2026-12-02',
+        description: 'Deleted Job Must Exclude',
+        quantity: 100,
+        rate: 100,
+        gst_percent: 18,
+        status: 'Delivered',
+      }),
+    });
+    await apiJson(`/api/jobs/${jDel.body.id}`, adminCookie, { method: 'DELETE' });
+
+    const vend = await apiJson('/api/vendors', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Filter Test Vendor', category: 'Paper' }),
+    });
+
+    // Purchase 1: Dec, Unpaid -> 8,000 + 960 = 8,960, part-paid 1,960 -> unpaid 7,000
+    const pDec = await apiJson('/api/purchases', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        vendor_id: vend.body.id,
+        purchase_date: '2026-12-01',
+        item: 'Dec Paper',
+        quantity: 8,
+        rate: 1000,
+        gst_percent: 12,
+        bill_no: 'BILL-DEC',
+        payment_status: 'Unpaid',
+      }),
+    });
+    await apiJson('/api/vendor-payments', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        vendor_id: vend.body.id,
+        purchase_id: pDec.body.id,
+        amount: 1960,
+        payment_date: '2026-12-05',
+        mode: 'Bank',
+      }),
+    });
+
+    // Purchase 2: Nov, Paid -> 4,000 + 720 = 4,720, unpaid 0
+    await apiJson('/api/purchases', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        vendor_id: vend.body.id,
+        purchase_date: '2026-11-10',
+        item: 'Nov Card',
+        quantity: 4,
+        rate: 1000,
+        gst_percent: 18,
+        bill_no: 'BILL-NOV',
+        payment_status: 'Paid',
+      }),
+    });
+
+    // Purchase 3: Soft-deleted -> MUST NEVER be counted
+    const pDel = await apiJson('/api/purchases', adminCookie, {
+      method: 'POST',
+      body: JSON.stringify({
+        vendor_id: vend.body.id,
+        purchase_date: '2026-12-03',
+        item: 'Deleted Bill',
+        quantity: 3,
+        rate: 1000,
+        gst_percent: 18,
+        bill_no: 'BILL-DEL',
+        payment_status: 'Unpaid',
+      }),
+    });
+    await apiJson(`/api/purchases/${pDel.body.id}`, adminCookie, { method: 'DELETE' });
+
+    const [jobsRes, custsRes, purchasesRes, vendorsRes] = await Promise.all([
+      apiJson('/api/jobs', adminCookie),
+      apiJson('/api/customers', adminCookie),
+      apiJson('/api/purchases', adminCookie),
+      apiJson('/api/vendors', adminCookie),
+    ]);
+
+    // A. Jobs: All time, Hide Quote OFF -> 3 jobs (deleted excluded, Quote included)
+    const allJobsNoHide = filterJobs(
+      jobsRes.body,
+      { search: '', dateField: 'job_date', fromDate: '', toDate: '', status: 'all', hideQuotes: false },
+      custsRes.body
+    );
+    const totNoHide = computeJobsTotals(allJobsNoHide);
+    assert.equal(totNoHide.count, 3);
+    assert.equal(totNoHide.amountBeforeGst, 115000);
+    assert.equal(totNoHide.gstAmount, 20700);
+    assert.equal(totNoHide.grandTotal, 135700);
+    assert.equal(totNoHide.balanceDue, 131700);
+
+    // B. Jobs: All time, Hide Quote ON -> 2 jobs (Quote + deleted excluded)
+    const allJobsHideQuote = filterJobs(
+      jobsRes.body,
+      { search: '', dateField: 'job_date', fromDate: '', toDate: '', status: 'all', hideQuotes: true },
+      custsRes.body
+    );
+    const totHideQuote = computeJobsTotals(allJobsHideQuote);
+    assert.equal(totHideQuote.count, 2);
+    assert.equal(totHideQuote.amountBeforeGst, 15000);
+    assert.equal(totHideQuote.gstAmount, 2700);
+    assert.equal(totHideQuote.grandTotal, 17700);
+    assert.equal(totHideQuote.balanceDue, 13700);
+
+    // C. Jobs: This month (Dec 2026) by Job Date, Hide Quote ON -> only Job 1
+    const decRange = getDatePresetRange('this_month', '2026-12-17');
+    const decByJobDate = filterJobs(
+      jobsRes.body,
+      { search: '', dateField: 'job_date', ...decRange, status: 'all', hideQuotes: true },
+      custsRes.body
+    );
+    const totDecJobDate = computeJobsTotals(decByJobDate);
+    assert.equal(totDecJobDate.count, 1);
+    assert.equal(totDecJobDate.amountBeforeGst, 5000);
+    assert.equal(totDecJobDate.gstAmount, 900);
+    assert.equal(totDecJobDate.grandTotal, 5900);
+    assert.equal(totDecJobDate.balanceDue, 5900);
+
+    // D. Jobs: This month (Dec 2026) by Delivery Date, Hide Quote ON -> Job 1 + Job 2
+    const decByDeliveryDate = filterJobs(
+      jobsRes.body,
+      { search: '', dateField: 'delivery_date', ...decRange, status: 'all', hideQuotes: true },
+      custsRes.body
+    );
+    const totDecDelivery = computeJobsTotals(decByDeliveryDate);
+    assert.equal(totDecDelivery.count, 2);
+    assert.equal(totDecDelivery.amountBeforeGst, 15000);
+    assert.equal(totDecDelivery.grandTotal, 17700);
+    assert.equal(totDecDelivery.balanceDue, 13700);
+
+    // E. Filtered Jobs CSV & Excel export contain ONLY the filtered rows
+    const jobsCsv = buildFilteredJobsCsv(allJobsHideQuote);
+    assert.ok(jobsCsv.includes('Dec Delivered Job'));
+    assert.ok(jobsCsv.includes('Nov Job Dec Delivery'));
+    assert.ok(!jobsCsv.includes('Big Quote Job'));
+    assert.ok(!jobsCsv.includes('Deleted Job Must Exclude'));
+    assert.ok(jobsCsv.includes('05-12-2026')); // DD-MM-YYYY
+
+    const jobsXlsxBytes = await buildFilteredJobsWorkbook(allJobsHideQuote);
+    const jobsWb = new ExcelJS.Workbook();
+    await jobsWb.xlsx.load(Buffer.from(jobsXlsxBytes) as any);
+    const jobsWs = jobsWb.getWorksheet('Filtered Job Orders')!;
+    // 1 header + 2 filtered rows + 1 total row = 4 rows
+    assert.equal(jobsWs.rowCount, 4);
+    assert.equal(jobsWs.getCell('A4').value, 'Total (2 jobs)');
+    assert.equal(jobsWs.getCell('L4').value, 15000);
+
+    // F. Purchases: All time, All status (deleted excluded)
+    const allPurchases = filterPurchases(
+      purchasesRes.body,
+      { fromDate: '', toDate: '', paymentStatus: 'all' },
+      vendorsRes.body
+    );
+    const totAllPur = computePurchasesTotals(allPurchases);
+    assert.equal(totAllPur.count, 2);
+    assert.equal(totAllPur.amountBeforeGst, 12000);
+    assert.equal(totAllPur.gstAmount, 1680);
+    assert.equal(totAllPur.grandTotal, 13680);
+    assert.equal(totAllPur.unpaidBalance, 7000);
+
+    // G. Purchases: This month (Dec 2026), Unpaid -> Purchase 1 only
+    const decUnpaidPur = filterPurchases(
+      purchasesRes.body,
+      { ...decRange, paymentStatus: 'Unpaid' },
+      vendorsRes.body
+    );
+    const totDecUnpaid = computePurchasesTotals(decUnpaidPur);
+    assert.equal(totDecUnpaid.count, 1);
+    assert.equal(totDecUnpaid.amountBeforeGst, 8000);
+    assert.equal(totDecUnpaid.gstAmount, 960);
+    assert.equal(totDecUnpaid.grandTotal, 8960);
+    assert.equal(totDecUnpaid.unpaidBalance, 7000);
+
+    // H. Filtered Purchases CSV & Excel export
+    const purCsv = buildFilteredPurchasesCsv(decUnpaidPur);
+    assert.ok(purCsv.includes('BILL-DEC'));
+    assert.ok(!purCsv.includes('BILL-NOV'));
+    assert.ok(!purCsv.includes('BILL-DEL'));
+    assert.ok(purCsv.includes('01-12-2026'));
+
+    const purXlsxBytes = await buildFilteredPurchasesWorkbook(decUnpaidPur);
+    const purWb = new ExcelJS.Workbook();
+    await purWb.xlsx.load(Buffer.from(purXlsxBytes) as any);
+    const purWs = purWb.getWorksheet('Filtered Purchases')!;
+    assert.equal(purWs.rowCount, 3); // header + 1 row + total
+    assert.equal(purWs.getCell('A3').value, 'Total (1 bills)');
+    assert.equal(purWs.getCell('M3').value, 7000);
   });
 });

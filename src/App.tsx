@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   Activity,
+  BarChart3,
   Briefcase,
   CheckCircle2,
   CheckSquare,
@@ -34,6 +35,7 @@ import { JobsPage } from './pages/JobsPage.tsx';
 import { LoginPage } from './pages/LoginPage.tsx';
 import { PurchasesPage } from './pages/PurchasesPage.tsx';
 import { ReceiptsPage } from './pages/ReceiptsPage.tsx';
+import { ReportsPage } from './pages/ReportsPage.tsx';
 import { TrashPage } from './pages/TrashPage.tsx';
 import { VendorPaymentsPage } from './pages/VendorPaymentsPage.tsx';
 import { VendorsPage } from './pages/VendorsPage.tsx';
@@ -56,6 +58,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'vendors', label: 'Vendors', icon: Store },
   { id: 'purchases', label: 'Purchases', icon: ShoppingBag },
   { id: 'vendor-payments', label: 'Vendor Payments', icon: CreditCard },
+  { id: 'reports', label: 'Reports', icon: BarChart3, adminOnly: true },
   { id: 'activity', label: 'Live Activity Log', icon: Activity },
   { id: 'trash', label: 'Trash & Restore', icon: Trash2, adminOnly: true },
   { id: 'import', label: 'Excel Import', icon: FileSpreadsheet, adminOnly: true },
@@ -64,22 +67,34 @@ const NAV_ITEMS: NavItem[] = [
 
 const VALID_PAGES = new Set<PageKey>(NAV_ITEMS.map((n) => n.id));
 
-function parseRouteFromHash(): { page: PageKey; customerId: number | null; jobId: number | null } {
-  if (typeof window === 'undefined') return { page: 'dashboard', customerId: null, jobId: null };
+function parseRouteFromHash(): {
+  page: PageKey;
+  customerId: number | null;
+  jobId: number | null;
+  vendorId: number | null;
+} {
+  if (typeof window === 'undefined') {
+    return { page: 'dashboard', customerId: null, jobId: null, vendorId: null };
+  }
   const raw = window.location.hash.replace(/^#\/?/, '');
   const custMatch = raw.match(/^customers\/(\d+)$/);
   if (custMatch) {
-    return { page: 'customers', customerId: Number(custMatch[1]), jobId: null };
+    return { page: 'customers', customerId: Number(custMatch[1]), jobId: null, vendorId: null };
   }
   const jobMatch = raw.match(/^jobs\/(\d+)$/);
   if (jobMatch) {
-    return { page: 'jobs', customerId: null, jobId: Number(jobMatch[1]) };
+    return { page: 'jobs', customerId: null, jobId: Number(jobMatch[1]), vendorId: null };
+  }
+  const vendMatch = raw.match(/^vendors\/(\d+)$/);
+  if (vendMatch) {
+    return { page: 'vendors', customerId: null, jobId: null, vendorId: Number(vendMatch[1]) };
   }
   const candidate = raw as PageKey;
   return {
     page: VALID_PAGES.has(candidate) ? candidate : 'dashboard',
     customerId: null,
     jobId: null,
+    vendorId: null,
   };
 }
 
@@ -90,6 +105,7 @@ export default function App() {
   const [page, setPageState] = useState<PageKey>(initialRoute.page);
   const [selectedCustomerId, setSelectedCustomerId] = useState<number | null>(initialRoute.customerId);
   const [selectedJobId, setSelectedJobId] = useState<number | null>(initialRoute.jobId);
+  const [selectedVendorId, setSelectedVendorId] = useState<number | null>(initialRoute.vendorId);
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   const [quickJobOpen, setQuickJobOpen] = useState(false);
@@ -105,6 +121,7 @@ export default function App() {
   const navigateTo = (next: PageKey) => {
     setSelectedCustomerId(null);
     setSelectedJobId(null);
+    setSelectedVendorId(null);
     setPageState(next);
     if (typeof window !== 'undefined' && window.location.hash !== `#${next}`) {
       window.location.hash = next;
@@ -114,6 +131,7 @@ export default function App() {
   const openCustomer360 = (customerId: number) => {
     setSelectedCustomerId(customerId);
     setSelectedJobId(null);
+    setSelectedVendorId(null);
     setPageState('customers');
     if (typeof window !== 'undefined' && window.location.hash !== `#customers/${customerId}`) {
       window.location.hash = `customers/${customerId}`;
@@ -123,9 +141,21 @@ export default function App() {
   const openJobDetail = (jobId: number) => {
     setSelectedJobId(jobId);
     setSelectedCustomerId(null);
+    setSelectedVendorId(null);
     setPageState('jobs');
     if (typeof window !== 'undefined' && window.location.hash !== `#jobs/${jobId}`) {
       window.location.hash = `jobs/${jobId}`;
+    }
+  };
+
+  const openVendor = (vendorId: number | null) => {
+    setSelectedVendorId(vendorId);
+    setSelectedCustomerId(null);
+    setSelectedJobId(null);
+    setPageState('vendors');
+    const nextHash = vendorId ? `vendors/${vendorId}` : 'vendors';
+    if (typeof window !== 'undefined' && window.location.hash !== `#${nextHash}`) {
+      window.location.hash = nextHash;
     }
   };
 
@@ -135,6 +165,7 @@ export default function App() {
       setPageState(parsed.page);
       setSelectedCustomerId(parsed.customerId);
       setSelectedJobId(parsed.jobId);
+      setSelectedVendorId(parsed.vendorId);
     };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
@@ -152,6 +183,7 @@ export default function App() {
     setUser(null);
     setSelectedCustomerId(null);
     setSelectedJobId(null);
+    setSelectedVendorId(null);
     if (typeof window !== 'undefined') {
       window.location.hash = '';
     }
@@ -177,7 +209,9 @@ export default function App() {
       ? 'Customer 360'
       : activePage === 'jobs' && selectedJobId
         ? 'Job Detail'
-        : NAV_ITEMS.find((n) => n.id === activePage)?.label || 'Dashboard';
+        : activePage === 'vendors' && selectedVendorId
+          ? 'Vendor Detail'
+          : NAV_ITEMS.find((n) => n.id === activePage)?.label || 'Dashboard';
 
   const openHistory = (table: string, id: number | string, label: string) => {
     setHistoryTarget({ table, id, label });
@@ -344,10 +378,26 @@ export default function App() {
             )
           )}
           {activePage === 'receipts' && <ReceiptsPage key={`rcp-${refreshTick}`} role={user.role} onOpenHistory={openHistory} />}
-          {activePage === 'vendors' && <VendorsPage role={user.role} onOpenHistory={openHistory} />}
+          {activePage === 'vendors' && (
+            <VendorsPage
+              role={user.role}
+              selectedVendorId={selectedVendorId}
+              onSelectVendor={openVendor}
+              onOpenHistory={openHistory}
+              refreshTick={refreshTick}
+            />
+          )}
           {activePage === 'purchases' && <PurchasesPage role={user.role} onOpenHistory={openHistory} />}
           {activePage === 'vendor-payments' && <VendorPaymentsPage role={user.role} onOpenHistory={openHistory} />}
           {activePage === 'follow-ups' && <FollowUpsPage key={`fu-${refreshTick}`} role={user.role} onOpenHistory={openHistory} />}
+          {activePage === 'reports' && user.role === 'Admin' && (
+            <ReportsPage
+              role={user.role}
+              refreshTick={refreshTick}
+              onOpenCustomer360={openCustomer360}
+              onOpenVendor={(vendorId) => openVendor(vendorId)}
+            />
+          )}
           {activePage === 'activity' && <ActivityPage role={user.role} onOpenHistory={openHistory} />}
           {activePage === 'trash' && user.role === 'Admin' && <TrashPage />}
           {activePage === 'import' && user.role === 'Admin' && <ImportPage />}
