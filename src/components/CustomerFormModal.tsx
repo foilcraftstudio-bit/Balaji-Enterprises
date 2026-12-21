@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { Customer } from '../types.ts';
 import { apiFetch } from '../utils/api.ts';
 import { Modal } from './Modal.tsx';
+import { useToast } from './ToastProvider.tsx';
 
 const emptyForm = {
   name: '',
@@ -29,6 +30,7 @@ export function CustomerFormModal({
   const [form, setForm] = useState(emptyForm);
   const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
+  const { showError } = useToast();
 
   useEffect(() => {
     if (!open) return;
@@ -71,70 +73,76 @@ export function CustomerFormModal({
       }
       onClose();
     } catch (err: any) {
-      setError(err.message);
+      const msg = err?.message || 'Unknown error';
+      setError(msg);
+      showError(`Failed to save: ${msg}`);
     } finally {
       setSaving(false);
     }
   };
 
+  const inputCls =
+    'w-full px-3 py-1.5 border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 rounded-lg';
+  const labelCls = 'block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1';
+
   return (
     <Modal open={open} onClose={onClose} title={editCustomer ? 'Edit Customer' : 'Add Customer'}>
       {error && (
-        <div className="mb-3 p-2.5 bg-red-50 border border-red-200 text-xs text-red-700 rounded-lg">
+        <div className="mb-3 p-2.5 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 text-xs text-red-700 dark:text-red-200 rounded-lg">
           {error}
         </div>
       )}
       <form onSubmit={handleSave} className="space-y-3 text-sm">
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div className="sm:col-span-2">
-            <label className="block text-xs font-medium text-slate-700 mb-1">
+            <label className={labelCls}>
               Customer / Business Name *
             </label>
             <input
               required
               value={form.name}
               onChange={(e) => setForm({ ...form, name: e.target.value })}
-              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+              className={inputCls}
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Contact Person</label>
+            <label className={labelCls}>Contact Person</label>
             <input
               value={form.contact_person}
               onChange={(e) => setForm({ ...form, contact_person: e.target.value })}
-              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+              className={inputCls}
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Phone</label>
+            <label className={labelCls}>Phone</label>
             <input
               value={form.phone}
               onChange={(e) => setForm({ ...form, phone: e.target.value })}
-              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+              className={inputCls}
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Email</label>
+            <label className={labelCls}>Email</label>
             <input
               type="email"
               value={form.email}
               onChange={(e) => setForm({ ...form, email: e.target.value })}
-              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+              className={inputCls}
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
+            <label className={labelCls}>
               GSTIN (15 chars, optional)
             </label>
             <input
               value={form.gstin}
               onChange={(e) => setForm({ ...form, gstin: e.target.value.toUpperCase() })}
               placeholder="27AAACB1234F1Z5"
-              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg font-mono"
+              className={`${inputCls} font-mono`}
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
+            <label className={labelCls}>
               Credit Terms (Days)
             </label>
             <input
@@ -143,15 +151,15 @@ export function CustomerFormModal({
               max="365"
               value={form.credit_terms_days}
               onChange={(e) => setForm({ ...form, credit_terms_days: e.target.value })}
-              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+              className={inputCls}
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Status</label>
+            <label className={labelCls}>Status</label>
             <select
               value={form.status}
               onChange={(e) => setForm({ ...form, status: e.target.value as any })}
-              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg bg-white"
+              className={inputCls}
             >
               <option value="Lead">Lead</option>
               <option value="Active">Active</option>
@@ -159,28 +167,28 @@ export function CustomerFormModal({
             </select>
           </div>
           <div className="sm:col-span-2">
-            <label className="block text-xs font-medium text-slate-700 mb-1">Address</label>
+            <label className={labelCls}>Address</label>
             <input
               value={form.address}
               onChange={(e) => setForm({ ...form, address: e.target.value })}
-              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+              className={inputCls}
             />
           </div>
           <div className="sm:col-span-2">
-            <label className="block text-xs font-medium text-slate-700 mb-1">Notes</label>
+            <label className={labelCls}>Notes</label>
             <textarea
               rows={2}
               value={form.notes}
               onChange={(e) => setForm({ ...form, notes: e.target.value })}
-              className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+              className={inputCls}
             />
           </div>
         </div>
-        <div className="flex justify-end gap-2 pt-2 border-t border-slate-200">
+        <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-700">
           <button
             type="button"
             onClick={onClose}
-            className="px-3 py-1.5 text-xs font-medium border border-slate-300 rounded-lg"
+            className="px-3 py-1.5 text-xs font-medium border border-slate-300 dark:border-slate-600 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800"
           >
             Cancel
           </button>

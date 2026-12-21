@@ -2,6 +2,25 @@
 
 All notable changes for **Murugan Enterprise CRM** are recorded here.
 
+## [1.6.0] - 2026-12-18
+
+### Frontend Upgrade — Item 6: UI Polish, Toasts, Skeletons, Empty States, Consistent Status Colours, Dark Mode & Confirm Dialogs
+- **Global Toast Notifications (`src/components/ToastProvider.tsx`, `src/main.tsx`)**:
+  - Added app-wide toast notifications across Save, Update, Delete, Restore, and Print actions; success toasts auto-dismiss after 3 seconds while error toasts stay visible until manually closed.
+- **Loading Skeletons (`src/components/Skeleton.tsx`)**:
+  - Added animated grey placeholder skeletons (`CardsSkeleton`, `TableSkeleton`, `KanbanSkeleton`, `DetailSkeleton`) across Dashboard, Lists, Reports, Admin Settings, Import, Trash, Activity, Job Detail, Customer 360, and Vendor Detail pages.
+- **Empty States (`src/components/EmptyState.tsx`)**:
+  - Added friendly empty-state messages with a single clear action button across Job Orders, Customers, Receipts, Purchases, Vendors, Vendor Payments, Follow-ups, Reports, Trash, and Activity pages.
+- **Consistent Status Colours (`src/utils/statusStyles.ts`, `src/components/StatusBadge.tsx`)**:
+  - Unified job status badges and Kanban column colours across Board, Table, Job Detail, Customer 360, Dashboard, and Global Search (`Quote` = grey, `In Production` = blue, `Ready` = amber, `Delivered` = green, `Paid` = dark green) with both colour dot and text label.
+- **Dark Mode & Print Guarantee (`src/App.tsx`, `src/index.css`, `src/components/PrintableJobDocuments.tsx`)**:
+  - Added a top-bar Light/Dark theme toggle remembered in `localStorage` (`murugan_crm_theme`) with readable contrast across all screens, modals, and tables.
+  - Extracted `PrintableJobDocuments` with zero `dark:` classes (`bg-white text-slate-900`) and `@media print` white/black overrides so printed Job Tickets and GST Tax Invoices always stay white background with black text.
+- **Confirm Dialogs (`src/components/ConfirmDialog.tsx`)**:
+  - Replaced browser `confirm()` alerts and added in-app `"Are you sure?"` confirmation modals naming the exact record for every soft delete and Trash restore.
+- **Tests (`tests/crm.test.ts`)**:
+  - Added Item 6 test verifying `PrintableJobDocuments` renders byte-for-byte identical white/black invoice & ticket markup with dark mode on vs off, `@media print` CSS guarantees, and consistent status colour definitions.
+
 ## [1.5.1] - 2026-12-17
 
 ### Frontend Upgrade — Item 5b: Date Filters, Totals & Filtered Exports on Job Orders and Purchases

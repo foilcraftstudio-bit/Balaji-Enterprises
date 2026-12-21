@@ -3,7 +3,6 @@ import {
   Activity,
   BarChart3,
   Briefcase,
-  CheckCircle2,
   CheckSquare,
   CreditCard,
   FileSpreadsheet,
@@ -11,11 +10,13 @@ import {
   LayoutDashboard,
   LogOut,
   Menu,
+  Moon,
   Plus,
   Printer,
   Settings,
   ShoppingBag,
   Store,
+  Sun,
   Trash2,
   Users,
   X,
@@ -23,6 +24,7 @@ import {
 import { GlobalSearch } from './components/GlobalSearch.tsx';
 import { HistoryModal } from './components/HistoryModal.tsx';
 import { JobFormModal } from './components/JobFormModal.tsx';
+import { useToast } from './components/ToastProvider.tsx';
 import { ActivityPage } from './pages/ActivityPage.tsx';
 import { AdminSettingsPage } from './pages/AdminSettingsPage.tsx';
 import { Customer360Page } from './pages/Customer360Page.tsx';
@@ -110,7 +112,27 @@ export default function App() {
 
   const [quickJobOpen, setQuickJobOpen] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
-  const [toastMsg, setToastMsg] = useState('');
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      return localStorage.getItem('murugan_crm_theme') === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+  const { showSuccess } = useToast();
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.toggle('dark', theme === 'dark');
+    }
+    try {
+      localStorage.setItem('murugan_crm_theme', theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
+  const toggleTheme = () => setTheme((t) => (t === 'dark' ? 'light' : 'dark'));
 
   const [historyTarget, setHistoryTarget] = useState<{
     table: string;
@@ -192,8 +214,12 @@ export default function App() {
 
   if (checkingAuth) {
     return (
-      <div className="min-h-screen flex items-center justify-center text-sm text-slate-500">
-        Loading Murugan Enterprise CRM...
+      <div className="min-h-screen bg-slate-100 dark:bg-slate-950 flex items-center justify-center p-6">
+        <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 space-y-3">
+          <div className="animate-pulse h-5 w-44 rounded bg-slate-200 dark:bg-slate-700" />
+          <div className="animate-pulse h-4 w-full rounded bg-slate-200 dark:bg-slate-700" />
+          <div className="animate-pulse h-4 w-3/4 rounded bg-slate-200 dark:bg-slate-700" />
+        </div>
       </div>
     );
   }
@@ -218,7 +244,7 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-100 flex">
+    <div className="min-h-screen bg-slate-100 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex">
       {/* Mobile backdrop */}
       {sidebarOpen && (
         <div
@@ -295,21 +321,31 @@ export default function App() {
 
       {/* Main Content */}
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="no-print bg-white border-b border-slate-200 px-4 py-2.5 sticky top-0 z-20">
+        <header className="no-print bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 px-4 py-2.5 sticky top-0 z-20">
           <div className="flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex items-center gap-2.5">
               <button
                 type="button"
                 onClick={() => setSidebarOpen(true)}
-                className="lg:hidden p-1.5 rounded-lg border border-slate-200 text-slate-700"
+                className="lg:hidden p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200"
                 aria-label="Open menu"
               >
                 <Menu className="w-5 h-5" />
               </button>
-              <h2 className="text-base font-bold text-slate-900">{currentTitle}</h2>
+              <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">{currentTitle}</h2>
             </div>
 
             <div className="flex items-center gap-2 sm:order-3">
+              <button
+                type="button"
+                onClick={toggleTheme}
+                aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+                title={theme === 'dark' ? 'Light mode' : 'Dark mode'}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-200 dark:hover:bg-slate-700 shrink-0"
+              >
+                {theme === 'dark' ? <Sun className="w-4 h-4 text-amber-400" /> : <Moon className="w-4 h-4" />}
+                <span className="hidden sm:inline">{theme === 'dark' ? 'Light' : 'Dark'}</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setQuickJobOpen(true)}
@@ -412,18 +448,9 @@ export default function App() {
         userRole={user.role}
         onSaved={({ jobNo }) => {
           setRefreshTick((n) => n + 1);
-          setToastMsg(`Created job ${jobNo || ''}`.trim());
-          setTimeout(() => setToastMsg(''), 4000);
+          showSuccess(jobNo ? `Job ${jobNo} created` : 'Job saved');
         }}
       />
-
-      {/* Global toast */}
-      {toastMsg && (
-        <div className="no-print fixed bottom-4 left-4 sm:left-auto sm:right-4 z-50 flex items-center gap-2 px-3.5 py-2.5 rounded-lg shadow-lg bg-slate-900 text-white text-xs font-medium">
-          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-          <span>{toastMsg}</span>
-        </div>
-      )}
 
       <HistoryModal target={historyTarget} onClose={() => setHistoryTarget(null)} />
     </div>

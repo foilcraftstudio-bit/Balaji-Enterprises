@@ -3,6 +3,7 @@ import { Briefcase, Search, Users, X } from 'lucide-react';
 import type { Customer, JobOrder } from '../types.ts';
 import { apiFetch } from '../utils/api.ts';
 import { formatINR } from '../utils/format.ts';
+import { StatusBadge } from './StatusBadge.tsx';
 
 export function GlobalSearch({
   refreshTick,
@@ -109,7 +110,7 @@ export function GlobalSearch({
         }}
         placeholder="Search customer, job no., phone..."
         aria-label="Global search"
-        className="w-full pl-9 pr-8 py-1.5 text-sm bg-slate-50 border border-slate-300 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+        className="w-full pl-9 pr-8 py-1.5 text-sm bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 rounded-lg focus:bg-white dark:focus:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
       />
       {query && (
         <button
@@ -127,18 +128,18 @@ export function GlobalSearch({
       )}
 
       {showDropdown && (
-        <div className="absolute left-0 right-0 mt-1.5 bg-white border border-slate-200 rounded-xl shadow-xl z-50 max-h-96 overflow-y-auto divide-y divide-slate-100">
+        <div className="absolute left-0 right-0 mt-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl z-50 max-h-96 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
           {loading && matchedCustomers.length === 0 && matchedJobs.length === 0 ? (
-            <div className="px-4 py-4 text-xs text-slate-500 text-center">Searching...</div>
+            <div className="px-4 py-4 text-xs text-slate-500 dark:text-slate-400 text-center">Searching...</div>
           ) : !debouncedQuery ? (
-            <div className="px-4 py-3 text-xs text-slate-500 text-center">Searching...</div>
+            <div className="px-4 py-3 text-xs text-slate-500 dark:text-slate-400 text-center">Searching...</div>
           ) : matchedCustomers.length === 0 && matchedJobs.length === 0 ? (
-            <div className="px-4 py-5 text-xs text-slate-500 text-center">No results found</div>
+            <div className="px-4 py-5 text-xs text-slate-500 dark:text-slate-400 text-center">No results found</div>
           ) : (
             <>
               {matchedCustomers.length > 0 && (
                 <div className="py-1.5">
-                  <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                  <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
                     <Users className="w-3 h-3" /> Customers ({matchedCustomers.length})
                   </div>
                   {matchedCustomers.map((c) => (
@@ -150,13 +151,13 @@ export function GlobalSearch({
                         setQuery('');
                         onSelectCustomer(c);
                       }}
-                      className="w-full text-left px-3 py-2 hover:bg-indigo-50 flex items-center justify-between gap-2 text-xs"
+                      className="w-full text-left px-3 py-2 hover:bg-indigo-50 dark:hover:bg-slate-800 flex items-center justify-between gap-2 text-xs"
                     >
                       <div className="min-w-0">
-                        <div className="font-semibold text-slate-900 truncate">{c.name}</div>
-                        <div className="text-slate-500 font-mono truncate">{c.phone || 'No phone'}</div>
+                        <div className="font-semibold text-slate-900 dark:text-slate-100 truncate">{c.name}</div>
+                        <div className="text-slate-500 dark:text-slate-400 font-mono truncate">{c.phone || 'No phone'}</div>
                       </div>
-                      <span className="text-[11px] font-mono text-amber-700 shrink-0">
+                      <span className="text-[11px] font-mono text-amber-700 dark:text-amber-400 shrink-0">
                         {formatINR(c.balance_due)}
                       </span>
                     </button>
@@ -166,7 +167,7 @@ export function GlobalSearch({
 
               {matchedJobs.length > 0 && (
                 <div className="py-1.5">
-                  <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+                  <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
                     <Briefcase className="w-3 h-3" /> Jobs ({matchedJobs.length})
                   </div>
                   {matchedJobs.map((j) => (
@@ -178,18 +179,16 @@ export function GlobalSearch({
                         setQuery('');
                         onSelectJob(j);
                       }}
-                      className="w-full text-left px-3 py-2 hover:bg-indigo-50 flex items-center justify-between gap-2 text-xs"
+                      className="w-full text-left px-3 py-2 hover:bg-indigo-50 dark:hover:bg-slate-800 flex items-center justify-between gap-2 text-xs"
                     >
                       <div className="min-w-0">
-                        <div className="font-mono font-semibold text-indigo-800 truncate">
+                        <div className="font-mono font-semibold text-indigo-800 dark:text-indigo-300 truncate">
                           {j.job_no}{' '}
-                          <span className="font-sans font-normal text-slate-700">· {j.customer_name}</span>
+                          <span className="font-sans font-normal text-slate-700 dark:text-slate-300">· {j.customer_name}</span>
                         </div>
-                        <div className="text-slate-500 truncate">{j.description}</div>
+                        <div className="text-slate-500 dark:text-slate-400 truncate">{j.description}</div>
                       </div>
-                      <span className="text-[11px] font-medium px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 shrink-0">
-                        {j.status}
-                      </span>
+                      <StatusBadge status={j.status} />
                     </button>
                   ))}
                 </div>

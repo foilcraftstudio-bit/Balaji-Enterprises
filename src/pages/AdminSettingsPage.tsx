@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Building2, Database, Download, Plus, Save, Shield, UserCheck } from 'lucide-react';
+import { TableSkeleton } from '../components/Skeleton.tsx';
+import { useToast } from '../components/ToastProvider.tsx';
 import type { BusinessSettings } from '../types.ts';
 import { apiFetch } from '../utils/api.ts';
 import { INDIAN_STATES } from '../utils/format.ts';
@@ -36,8 +38,10 @@ export function AdminSettingsPage() {
     invoice_terms: '',
   });
   const [savingSettings, setSavingSettings] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
+  const { showSuccess, showError } = useToast();
 
   const [newUser, setNewUser] = useState({
     username: '',
@@ -46,12 +50,14 @@ export function AdminSettingsPage() {
     role: 'Staff' as 'Admin' | 'Staff',
   });
 
-  const load = () =>
-    Promise.all([
-      apiFetch<BusinessSettings>('/api/settings'),
-      apiFetch<{ backupsDir: string; files: BackupFile[] }>('/api/backups'),
-      apiFetch<CrmUser[]>('/api/users'),
-    ]).then(([s, b, u]) => {
+  const load = async () => {
+    setLoading(true);
+    try {
+      const [s, b, u] = await Promise.all([
+        apiFetch<BusinessSettings>('/api/settings'),
+        apiFetch<{ backupsDir: string; files: BackupFile[] }>('/api/backups'),
+        apiFetch<CrmUser[]>('/api/users'),
+      ]);
       if (s) {
         setSettingsForm({
           business_name: s.business_name || 'Balaji Enterprises',
@@ -69,7 +75,12 @@ export function AdminSettingsPage() {
       setBackupsDir(b.backupsDir);
       setFiles(b.files);
       setUsers(u);
-    });
+    } catch (e: any) {
+      showError(`Failed to load settings: ${e?.message || 'Error'}`);
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
     void load();
@@ -86,9 +97,11 @@ export function AdminSettingsPage() {
         body: JSON.stringify(settingsForm),
       });
       setMsg('Business & Invoice settings saved and recorded in the Audit Log.');
+      showSuccess('Business & Invoice settings saved');
       await load();
     } catch (e: any) {
       setErr(e.message);
+      showError(`Failed to save settings: ${e.message}`);
     } finally {
       setSavingSettings(false);
     }
@@ -97,9 +110,15 @@ export function AdminSettingsPage() {
   const handleBackupNow = async () => {
     setErr('');
     setMsg('');
-    const res = await apiFetch<{ filename: string; files: BackupFile[] }>('/api/backups/run', { method: 'POST' });
-    setFiles(res.files);
-    setMsg(`Created backup: ${res.filename} (keeping latest 30 daily backups).`);
+    try {
+      const res = await apiFetch<{ filename: string; files: BackupFile[] }>('/api/backups/run', { method: 'POST' });
+      setFiles(res.files);
+      setMsg(`Created backup: ${res.filename} (keeping latest 30 daily backups).`);
+      showSuccess(`Backup created: ${res.filename}`);
+    } catch (e: any) {
+      setErr(e.message);
+      showError(`Backup failed: ${e.message}`);
+    }
   };
 
   const handleCreateUser = async (e: React.FormEvent) => {
@@ -110,9 +129,11 @@ export function AdminSettingsPage() {
       await apiFetch('/api/users', { method: 'POST', body: JSON.stringify(newUser) });
       setNewUser({ username: '', full_name: '', password: '', role: 'Staff' });
       setMsg('New user created.');
+      showSuccess('User created');
       await load();
     } catch (e: any) {
       setErr(e.message);
+      showError(`Failed to create user: ${e.message}`);
     }
   };
 
@@ -123,24 +144,39 @@ export function AdminSettingsPage() {
         method: 'PATCH',
         body: JSON.stringify({ is_active: u.is_active ? 0 : 1 }),
       });
+      showSuccess(`User ${u.username} ${u.is_active ? 'disabled' : 'enabled'}`);
       await load();
     } catch (e: any) {
       setErr(e.message);
+      showError(`Failed to update user: ${e.message}`);
     }
   };
 
+  if (loading) {
+    return (
+      <div className="space-y-6 max-w-4xl">
+        <TableSkeleton rows={5} cols={2} />
+        <TableSkeleton rows={4} cols={3} />
+      </div>
+    );
+  }
+
+  const inputCls =
+    'w-full px-3 py-1.5 bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg';
+  const labelCls = 'block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1';
+
   return (
     <div className="space-y-6 max-w-4xl">
-      {msg && <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800">{msg}</div>}
-      {err && <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">{err}</div>}
+      {msg && <div className="p-3 bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 rounded-lg text-xs text-emerald-800 dark:text-emerald-200">{msg}</div>}
+      {err && <div className="p-3 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-200">{err}</div>}
 
       {/* Business & GST Invoice Settings */}
-      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
         <div className="flex items-center gap-2.5">
-          <Building2 className="w-5 h-5 text-indigo-700 shrink-0" />
+          <Building2 className="w-5 h-5 text-indigo-700 dark:text-indigo-400 shrink-0" />
           <div>
-            <h3 className="text-sm font-semibold text-slate-900">Business &amp; GST Invoice Settings</h3>
-            <p className="text-xs text-slate-500">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Business &amp; GST Invoice Settings</h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
               Used on printed GST Invoices and Authorised Signatory line. Every edit is automatically audit-logged.
             </p>
           </div>
@@ -149,46 +185,46 @@ export function AdminSettingsPage() {
         <form onSubmit={handleSaveSettings} className="space-y-3 text-sm">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
+              <label className={labelCls}>
                 Legal Business Name (GST Certificate) *
               </label>
               <input
                 required
                 value={settingsForm.business_name}
                 onChange={(e) => setSettingsForm({ ...settingsForm, business_name: e.target.value })}
-                className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+                className={inputCls}
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
+              <label className={labelCls}>
                 Trade Name (optional — printed smaller under Legal Name)
               </label>
               <input
                 value={settingsForm.trade_name}
                 onChange={(e) => setSettingsForm({ ...settingsForm, trade_name: e.target.value })}
                 placeholder="e.g., Murugan Enterprise"
-                className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+                className={inputCls}
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
+              <label className={labelCls}>
                 Business GSTIN (15 characters)
               </label>
               <input
                 value={settingsForm.gstin}
                 onChange={(e) => setSettingsForm({ ...settingsForm, gstin: e.target.value.toUpperCase() })}
                 placeholder="e.g., 27AABCU9603R1ZM"
-                className="w-full px-3 py-1.5 border border-slate-300 rounded-lg font-mono"
+                className={`${inputCls} font-mono`}
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
+              <label className={labelCls}>
                 Home State (for CGST+SGST vs IGST) *
               </label>
               <select
                 value={settingsForm.state_code}
                 onChange={(e) => setSettingsForm({ ...settingsForm, state_code: e.target.value })}
-                className="w-full px-3 py-1.5 border border-slate-300 rounded-lg bg-white"
+                className={inputCls}
               >
                 {INDIAN_STATES.map((st) => (
                   <option key={st.code} value={st.code}>
@@ -198,36 +234,36 @@ export function AdminSettingsPage() {
               </select>
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Phone</label>
+              <label className={labelCls}>Phone</label>
               <input
                 value={settingsForm.phone}
                 onChange={(e) => setSettingsForm({ ...settingsForm, phone: e.target.value })}
                 placeholder="e.g., +91 98200 XXXXX"
-                className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+                className={inputCls}
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Email</label>
+              <label className={labelCls}>Email</label>
               <input
                 type="email"
                 value={settingsForm.email}
                 onChange={(e) => setSettingsForm({ ...settingsForm, email: e.target.value })}
                 placeholder="e.g., accounts@example.com"
-                className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+                className={inputCls}
               />
             </div>
             <div className="sm:col-span-2">
-              <label className="block text-xs font-medium text-slate-700 mb-1">Business Address</label>
+              <label className={labelCls}>Business Address</label>
               <textarea
                 rows={2}
                 value={settingsForm.address}
                 onChange={(e) => setSettingsForm({ ...settingsForm, address: e.target.value })}
                 placeholder="Shop / Workshop address, Mumbai, Maharashtra PIN"
-                className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+                className={inputCls}
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
+              <label className={labelCls}>
                 Default HSN / SAC Code
               </label>
               <input
@@ -235,35 +271,35 @@ export function AdminSettingsPage() {
                 value={settingsForm.default_hsn_sac}
                 onChange={(e) => setSettingsForm({ ...settingsForm, default_hsn_sac: e.target.value })}
                 placeholder="Enter default HSN / SAC"
-                className="w-full px-3 py-1.5 border border-slate-300 rounded-lg font-mono"
+                className={`${inputCls} font-mono`}
               />
-              <div className="text-[11px] text-slate-500 mt-1">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
                 Confirm HSN/SAC code and GST rate with your CA.
               </div>
             </div>
             <div className="sm:col-span-2">
-              <label className="block text-xs font-medium text-slate-700 mb-1">Bank Details (printed on invoice)</label>
+              <label className={labelCls}>Bank Details (printed on invoice)</label>
               <textarea
                 rows={2}
                 value={settingsForm.bank_details}
                 onChange={(e) => setSettingsForm({ ...settingsForm, bank_details: e.target.value })}
                 placeholder="Bank Name, Account No., IFSC Code, Branch"
-                className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+                className={inputCls}
               />
             </div>
             <div className="sm:col-span-2">
-              <label className="block text-xs font-medium text-slate-700 mb-1">Invoice Terms &amp; Conditions</label>
+              <label className={labelCls}>Invoice Terms &amp; Conditions</label>
               <textarea
                 rows={2}
                 value={settingsForm.invoice_terms}
                 onChange={(e) => setSettingsForm({ ...settingsForm, invoice_terms: e.target.value })}
                 placeholder="1. Goods once printed cannot be returned.&#10;2. Subject to Mumbai jurisdiction."
-                className="w-full px-3 py-1.5 border border-slate-300 rounded-lg"
+                className={inputCls}
               />
             </div>
           </div>
 
-          <div className="flex justify-end pt-2 border-t border-slate-200">
+          <div className="flex justify-end pt-2 border-t border-slate-200 dark:border-slate-700">
             <button
               type="submit"
               disabled={savingSettings}
@@ -277,13 +313,13 @@ export function AdminSettingsPage() {
       </div>
 
       {/* Backups */}
-      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <Database className="w-5 h-5 text-indigo-700" />
+            <Database className="w-5 h-5 text-indigo-700 dark:text-indigo-400" />
             <div>
-              <h3 className="text-sm font-semibold text-slate-900">Automatic Daily Backups (Last 30 Retained)</h3>
-              <p className="text-xs text-slate-500">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Automatic Daily Backups (Last 30 Retained)</h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
                 SQLite snapshots of <code>./data/crm.db</code> are saved daily to <code className="font-mono">{backupsDir}</code>.
               </p>
             </div>
@@ -297,57 +333,59 @@ export function AdminSettingsPage() {
           </button>
         </div>
 
-        <div className="border border-slate-200 rounded-lg overflow-hidden">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase">
-              <tr>
-                <th className="px-3 py-2">Backup File</th>
-                <th className="px-3 py-2 text-right">Size</th>
-                <th className="px-3 py-2 text-right">Download</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {files.map((f) => (
-                <tr key={f.filename}>
-                  <td className="px-3 py-2 font-mono text-slate-800">{f.filename}</td>
-                  <td className="px-3 py-2 text-right font-mono text-slate-500">
-                    {(f.sizeBytes / 1024).toFixed(1)} KB
-                  </td>
-                  <td className="px-3 py-2 text-right">
-                    <a
-                      href={`/api/backups/download/${encodeURIComponent(f.filename)}`}
-                      className="inline-flex items-center gap-1 text-indigo-700 hover:underline font-medium"
-                    >
-                      <Download className="w-3.5 h-3.5" /> Download
-                    </a>
-                  </td>
-                </tr>
-              ))}
-              {files.length === 0 && (
+        <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 uppercase">
                 <tr>
-                  <td colSpan={3} className="px-3 py-4 text-center text-slate-500">No backup files yet.</td>
+                  <th className="px-3 py-2">Backup File</th>
+                  <th className="px-3 py-2 text-right">Size</th>
+                  <th className="px-3 py-2 text-right">Download</th>
                 </tr>
-              )}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {files.map((f) => (
+                  <tr key={f.filename}>
+                    <td className="px-3 py-2 font-mono text-slate-800 dark:text-slate-200">{f.filename}</td>
+                    <td className="px-3 py-2 text-right font-mono text-slate-500 dark:text-slate-400">
+                      {(f.sizeBytes / 1024).toFixed(1)} KB
+                    </td>
+                    <td className="px-3 py-2 text-right">
+                      <a
+                        href={`/api/backups/download/${encodeURIComponent(f.filename)}`}
+                        className="inline-flex items-center gap-1 text-indigo-700 dark:text-indigo-300 hover:underline font-medium"
+                      >
+                        <Download className="w-3.5 h-3.5" /> Download
+                      </a>
+                    </td>
+                  </tr>
+                ))}
+                {files.length === 0 && (
+                  <tr>
+                    <td colSpan={3} className="px-3 py-4 text-center text-slate-500 dark:text-slate-400">No backup files yet.</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
 
       {/* Users & Roles */}
-      <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
         <div className="flex items-center gap-2">
-          <Shield className="w-5 h-5 text-indigo-700" />
+          <Shield className="w-5 h-5 text-indigo-700 dark:text-indigo-400" />
           <div>
-            <h3 className="text-sm font-semibold text-slate-900">User Accounts &amp; Roles (bcrypt hashed)</h3>
-            <p className="text-xs text-slate-500">Admin has full access (delete, restore, export, import, backups, settings). Staff can enter and edit records.</p>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">User Accounts &amp; Roles (bcrypt hashed)</h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">Admin has full access (delete, restore, export, import, backups, settings). Staff can enter and edit records.</p>
           </div>
         </div>
 
         <form onSubmit={handleCreateUser} className="grid grid-cols-1 sm:grid-cols-5 gap-2 text-xs">
-          <input required placeholder="Username" value={newUser.username} onChange={(e) => setNewUser({ ...newUser, username: e.target.value })} className="px-2.5 py-1.5 border border-slate-300 rounded-lg" />
-          <input required placeholder="Full name" value={newUser.full_name} onChange={(e) => setNewUser({ ...newUser, full_name: e.target.value })} className="px-2.5 py-1.5 border border-slate-300 rounded-lg" />
-          <input required type="password" minLength={6} placeholder="Password (min 6)" value={newUser.password} onChange={(e) => setNewUser({ ...newUser, password: e.target.value })} className="px-2.5 py-1.5 border border-slate-300 rounded-lg" />
-          <select value={newUser.role} onChange={(e) => setNewUser({ ...newUser, role: e.target.value as any })} className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white">
+          <input required placeholder="Username" value={newUser.username} onChange={(e) => setNewUser({ ...newUser, username: e.target.value })} className="px-2.5 py-1.5 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg" />
+          <input required placeholder="Full name" value={newUser.full_name} onChange={(e) => setNewUser({ ...newUser, full_name: e.target.value })} className="px-2.5 py-1.5 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg" />
+          <input required type="password" minLength={6} placeholder="Password (min 6)" value={newUser.password} onChange={(e) => setNewUser({ ...newUser, password: e.target.value })} className="px-2.5 py-1.5 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg" />
+          <select value={newUser.role} onChange={(e) => setNewUser({ ...newUser, role: e.target.value as any })} className="px-2.5 py-1.5 border border-slate-300 dark:border-slate-700 rounded-lg bg-white dark:bg-slate-800">
             <option value="Staff">Staff</option>
             <option value="Admin">Admin</option>
           </select>
@@ -356,37 +394,39 @@ export function AdminSettingsPage() {
           </button>
         </form>
 
-        <div className="border border-slate-200 rounded-lg overflow-hidden">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase">
-              <tr>
-                <th className="px-3 py-2">Username</th>
-                <th className="px-3 py-2">Full Name</th>
-                <th className="px-3 py-2">Role</th>
-                <th className="px-3 py-2">Status</th>
-                <th className="px-3 py-2 text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {users.map((u) => (
-                <tr key={u.id}>
-                  <td className="px-3 py-2 font-mono font-semibold">{u.username}</td>
-                  <td className="px-3 py-2">{u.full_name}</td>
-                  <td className="px-3 py-2">
-                    <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${u.role === 'Admin' ? 'bg-indigo-100 text-indigo-800' : 'bg-slate-100 text-slate-800'}`}>
-                      {u.role}
-                    </span>
-                  </td>
-                  <td className="px-3 py-2">{u.is_active ? 'Active' : 'Disabled'}</td>
-                  <td className="px-3 py-2 text-right">
-                    <button type="button" onClick={() => toggleActive(u)} className="inline-flex items-center gap-1 text-indigo-700 hover:underline">
-                      <UserCheck className="w-3.5 h-3.5" /> {u.is_active ? 'Disable' : 'Enable'}
-                    </button>
-                  </td>
+        <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 uppercase">
+                <tr>
+                  <th className="px-3 py-2">Username</th>
+                  <th className="px-3 py-2">Full Name</th>
+                  <th className="px-3 py-2">Role</th>
+                  <th className="px-3 py-2">Status</th>
+                  <th className="px-3 py-2 text-right">Action</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {users.map((u) => (
+                  <tr key={u.id}>
+                    <td className="px-3 py-2 font-mono font-semibold">{u.username}</td>
+                    <td className="px-3 py-2">{u.full_name}</td>
+                    <td className="px-3 py-2">
+                      <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${u.role === 'Admin' ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200' : 'bg-slate-100 text-slate-800 dark:bg-slate-800 dark:text-slate-200'}`}>
+                        {u.role}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2">{u.is_active ? 'Active' : 'Disabled'}</td>
+                    <td className="px-3 py-2 text-right">
+                      <button type="button" onClick={() => toggleActive(u)} className="inline-flex items-center gap-1 text-indigo-700 dark:text-indigo-300 hover:underline">
+                        <UserCheck className="w-3.5 h-3.5" /> {u.is_active ? 'Disable' : 'Enable'}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
     </div>

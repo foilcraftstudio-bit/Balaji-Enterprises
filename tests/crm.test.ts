@@ -4,12 +4,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, test } from 'node:test';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import ExcelJS from 'exceljs';
 import type { AddressInfo } from 'node:net';
 import { createApp } from '../server/app.ts';
 import { listBackups, pruneOldBackups, runDailyBackup } from '../server/backup.ts';
 import { closeDb, getDb, initSchema } from '../server/db.ts';
 import { seedDatabase } from '../server/seed.ts';
+import { PrintableJobDocuments } from '../src/components/PrintableJobDocuments.tsx';
+import { JOB_STATUS_STYLES } from '../src/utils/statusStyles.ts';
 import {
   buildFilteredJobsCsv,
   buildFilteredJobsWorkbook,
@@ -1238,5 +1242,141 @@ describe('Murugan Enterprise CRM — Full 4-Phase Verification', () => {
     assert.equal(purWs.rowCount, 3); // header + 1 row + total
     assert.equal(purWs.getCell('A3').value, 'Total (1 bills)');
     assert.equal(purWs.getCell('M3').value, 7000);
+  });
+
+  test('Item 6: Printed GST Invoice & Job Ticket markup stays white/black and unchanged in dark mode + consistent status styles', () => {
+    const sampleJob = {
+      id: 1,
+      job_no: 'JOB-2026-0001',
+      invoice_no: 'INV/26-27/0001',
+      hsn_sac: '4911',
+      place_of_supply: '27',
+      job_date: '2026-12-10',
+      customer_id: 1,
+      customer_name: 'Bombay Mithai House',
+      customer_phone: '9820112233',
+      customer_gstin: '27AAACB1234F1Z5',
+      description: 'Gold Foil Sweet Box Sleeves',
+      product_type: 'Foil Stamping' as const,
+      size: '9x4 in',
+      material: '350 GSM Art Card',
+      quantity: 1000,
+      rate: 12,
+      amount: 12000,
+      gst_percent: 18,
+      gst_amount: 2160,
+      total: 14160,
+      delivery_date: '2026-12-15',
+      status: 'Delivered' as const,
+      notes: 'Pack in 100s',
+    };
+
+    const sampleCustomer = {
+      id: 1,
+      name: 'Bombay Mithai House',
+      contact_person: 'Ramesh Gupta',
+      phone: '9820112233',
+      email: 'orders@bombaymithai.in',
+      address: 'Kalbadevi, Mumbai 400002',
+      gstin: '27AAACB1234F1Z5',
+      credit_terms_days: 30,
+      status: 'Active' as const,
+      notes: '',
+      created_at: '2026-12-01',
+      updated_at: '2026-12-01',
+    };
+
+    const sampleSettings = {
+      id: 1,
+      business_name: 'Balaji Enterprises',
+      trade_name: 'Balaji Print & Foil',
+      gstin: '27AABCU9603R1ZM',
+      state_code: '27',
+      address: 'Lower Parel, Mumbai 400013',
+      phone: '9820011223',
+      email: 'accounts@balajiprint.in',
+      default_hsn_sac: '4911',
+      bank_details: 'HDFC Bank / A/C 123456',
+      invoice_terms: 'Subject to Mumbai jurisdiction.',
+      updated_at: '2026-12-16',
+    };
+
+    const prevDocument = (globalThis as any).document;
+    try {
+      // Simulate Light Mode
+      (globalThis as any).document = {
+        documentElement: { classList: { contains: () => false } },
+      };
+      const lightInvoiceHtml = renderToStaticMarkup(
+        React.createElement(PrintableJobDocuments, {
+          mode: 'invoice',
+          job: sampleJob,
+          customer: sampleCustomer,
+          settings: sampleSettings,
+          invoiceDateIso: '2026-12-18',
+        })
+      );
+      const lightTicketHtml = renderToStaticMarkup(
+        React.createElement(PrintableJobDocuments, {
+          mode: 'ticket',
+          job: sampleJob,
+          customer: sampleCustomer,
+          settings: sampleSettings,
+          invoiceDateIso: '2026-12-18',
+        })
+      );
+
+      // Simulate Dark Mode ON (<html class="dark">)
+      (globalThis as any).document = {
+        documentElement: { classList: { contains: (cls: string) => cls === 'dark' } },
+      };
+      const darkInvoiceHtml = renderToStaticMarkup(
+        React.createElement(PrintableJobDocuments, {
+          mode: 'invoice',
+          job: sampleJob,
+          customer: sampleCustomer,
+          settings: sampleSettings,
+          invoiceDateIso: '2026-12-18',
+        })
+      );
+      const darkTicketHtml = renderToStaticMarkup(
+        React.createElement(PrintableJobDocuments, {
+          mode: 'ticket',
+          job: sampleJob,
+          customer: sampleCustomer,
+          settings: sampleSettings,
+          invoiceDateIso: '2026-12-18',
+        })
+      );
+
+      // Printed invoice & ticket markup must be byte-for-byte identical whether dark mode is on or off
+      assert.equal(darkInvoiceHtml, lightInvoiceHtml);
+      assert.equal(darkTicketHtml, lightTicketHtml);
+
+      // Printed markup must stay white background + dark text with zero dark: overrides
+      assert.ok(darkInvoiceHtml.includes('bg-white'));
+      assert.ok(darkInvoiceHtml.includes('text-slate-900'));
+      assert.ok(darkInvoiceHtml.includes('Tax Invoice'));
+      assert.ok(darkInvoiceHtml.includes('BALAJI ENTERPRISES') || darkInvoiceHtml.includes('Balaji Enterprises'));
+      assert.ok(darkInvoiceHtml.includes('INV/26-27/0001'));
+      assert.equal(darkInvoiceHtml.includes('dark:'), false);
+      assert.equal(darkTicketHtml.includes('dark:'), false);
+
+      // Verify @media print CSS forces white background & black text even when html.dark is active
+      const indexCss = fs.readFileSync(path.resolve(process.cwd(), 'src/index.css'), 'utf8');
+      assert.match(indexCss, /@custom-variant dark/);
+      assert.match(indexCss, /@media print/);
+      assert.match(indexCss, /html\.dark[\s\S]*background:\s*#ffffff\s*!important/);
+      assert.match(indexCss, /color:\s*#000000\s*!important/);
+
+      // Verify consistent status colour tokens
+      assert.match(JOB_STATUS_STYLES.Quote.badge, /slate/);
+      assert.match(JOB_STATUS_STYLES['In Production'].badge, /blue/);
+      assert.match(JOB_STATUS_STYLES.Ready.badge, /amber/);
+      assert.match(JOB_STATUS_STYLES.Delivered.badge, /emerald/);
+      assert.match(JOB_STATUS_STYLES.Paid.badge, /green-700/);
+    } finally {
+      (globalThis as any).document = prevDocument;
+    }
   });
 });

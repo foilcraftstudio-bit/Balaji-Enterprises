@@ -1,6 +1,6 @@
 # Project Status — Murugan Enterprise CRM
 
-Last updated: 2026-12-17
+Last updated: 2026-12-18
 
 ## Done
 - [x] SQLite database (`./data/crm.db`) with automatic audit triggers (`INSERT`, `UPDATE`, `SOFT DELETE`, `RESTORE`)
@@ -22,12 +22,13 @@ Last updated: 2026-12-17
 - [x] UI Upgrade Item 4: Job Detail page (`#jobs/<id>`, `JobDetailPage.tsx`), printable A4 Job Ticket (no prices), printable A4 GST Invoice (`Balaji Enterprises`, FY `INV/YY-YY/0001` assigned on first Print Invoice click and Admin-locked, CGST+SGST vs IGST via Place of Supply, amount in Indian words, CA note), Admin Business & GST Invoice Settings (`settings` table, `GET/PUT /api/settings`), and idempotent `pre-item4` migration backup (`backups/crm-pre-item4-2026-12-16.db`)
 - [x] UI Upgrade Item 5: Admin-only read-only **Reports** page (`#reports`, `ReportsPage.tsx`, `src/utils/reports.ts`, `src/utils/reportExport.ts`) with Monthly P&L (FY Apr–Mar & single month, Quotes excluded), GST Summary (CGST/SGST/IGST & `"Summary for reference, not a GST return"`), Customer Receivables Ageing (clicks to Customer 360), Vendor Payables Ageing (clicks to `#vendors/<id>` in `VendorsPage.tsx`), Admin-only `.xlsx` exports, plain-language calculation notes, empty states, and Item 5 tests (using existing endpoints only; no server/schema/trigger changes)
 - [x] UI Upgrade Item 5b: Date filters (`This month`, `Last month`, `This financial year`, `All time`, custom From/To), Job Date / Delivery Date switch, Status & `Hide Quote jobs` filters, live Totals bars, and Admin-only filtered CSV/Excel exports on **Job Orders** (`JobsPage.tsx`, shared across Board & Table) and **Purchases** (`PurchasesPage.tsx`), backed by `src/utils/listFilters.ts`, `src/utils/listExport.ts`, and Item 5b tests (no server/schema/trigger changes)
+- [x] UI Upgrade Item 6: Frontend-only UI Polish (`ToastProvider.tsx` 3s success / persistent error, `Skeleton.tsx` loading skeletons, `EmptyState.tsx` with action button, `StatusBadge.tsx` + `statusStyles.ts` consistent colours with text labels, top-bar Dark Mode toggle remembered in `localStorage`, `PrintableJobDocuments.tsx` + `@media print` white/black invoice guarantee, `ConfirmDialog.tsx` on all deletes & restores, and Item 6 printed-invoice dark-mode test)
 
 ## In Progress
 - [ ] User's master Excel workbook import (waiting for `.xlsx` file to be placed in `./import/`)
 
 ## Pending
-- [ ] UI Upgrade Item 6 (awaiting approval after Item 5b verification: UI Polish + Dark Mode)
+- [ ] All planned UI Upgrade Items (1–6) complete; awaiting user verification of Item 6 before any further items
 - [ ] Initialize Git repository (`git init` + initial commit) once Git is installed on the PC
 
 ## Known Bugs / Notes

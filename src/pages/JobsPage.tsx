@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  AlertCircle,
-  CheckCircle2,
+  Briefcase,
   Columns3,
   Download,
   GripVertical,
@@ -12,9 +11,13 @@ import {
   Search,
   Table2,
   Trash2,
-  X,
 } from 'lucide-react';
+import { ConfirmDialog, useConfirmDialog } from '../components/ConfirmDialog.tsx';
+import { EmptyState } from '../components/EmptyState.tsx';
 import { JobFormModal } from '../components/JobFormModal.tsx';
+import { KanbanSkeleton, TableSkeleton } from '../components/Skeleton.tsx';
+import { StatusBadge } from '../components/StatusBadge.tsx';
+import { useToast } from '../components/ToastProvider.tsx';
 import type { Customer, JobOrder, UserRole } from '../types.ts';
 import { apiFetch } from '../utils/api.ts';
 import { formatDDMMYYYY, formatINR, todayISO } from '../utils/format.ts';
@@ -26,57 +29,16 @@ import {
   getDatePresetRange,
   type JobDateField,
 } from '../utils/listFilters.ts';
+import { JOB_STATUS_STYLES } from '../utils/statusStyles.ts';
 
 const JOB_STATUSES = ['Quote', 'In Production', 'Ready', 'Delivered', 'Paid'] as const;
 type JobStatus = (typeof JOB_STATUSES)[number];
 type ViewMode = 'kanban' | 'table';
 
-const COLUMN_STYLES: Record<
-  JobStatus,
-  { headerBg: string; headerText: string; badge: string; dropRing: string }
-> = {
-  Quote: {
-    headerBg: 'bg-slate-100 border-slate-200',
-    headerText: 'text-slate-800',
-    badge: 'bg-slate-200 text-slate-800',
-    dropRing: 'ring-2 ring-slate-400 bg-slate-100/70',
-  },
-  'In Production': {
-    headerBg: 'bg-amber-50 border-amber-200',
-    headerText: 'text-amber-900',
-    badge: 'bg-amber-100 text-amber-800',
-    dropRing: 'ring-2 ring-amber-400 bg-amber-50/70',
-  },
-  Ready: {
-    headerBg: 'bg-indigo-50 border-indigo-200',
-    headerText: 'text-indigo-900',
-    badge: 'bg-indigo-100 text-indigo-800',
-    dropRing: 'ring-2 ring-indigo-500 bg-indigo-50/70',
-  },
-  Delivered: {
-    headerBg: 'bg-teal-50 border-teal-200',
-    headerText: 'text-teal-900',
-    badge: 'bg-teal-100 text-teal-800',
-    dropRing: 'ring-2 ring-teal-500 bg-teal-50/70',
-  },
-  Paid: {
-    headerBg: 'bg-emerald-50 border-emerald-200',
-    headerText: 'text-emerald-900',
-    badge: 'bg-emerald-100 text-emerald-800',
-    dropRing: 'ring-2 ring-emerald-500 bg-emerald-50/70',
-  },
-};
-
 function getCutoffDateISO(daysAgo: number): string {
   const d = new Date(`${todayISO()}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() - daysAgo);
   return d.toISOString().slice(0, 10);
-}
-
-interface ToastMsg {
-  id: number;
-  kind: 'success' | 'error';
-  text: string;
 }
 
 export function JobsPage({
@@ -109,6 +71,7 @@ export function JobsPage({
 
   const [rows, setRows] = useState<JobOrder[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
+  const [loading, setLoading] = useState(true);
   const [dataLoaded, setDataLoaded] = useState(false);
   const [search, setSearch] = useState('');
   const [dateField, setDateField] = useState<JobDateField>('job_date');
@@ -128,7 +91,8 @@ export function JobsPage({
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editJob, setEditJob] = useState<JobOrder | null>(null);
-  const [toasts, setToasts] = useState<ToastMsg[]>([]);
+  const { showSuccess, showError } = useToast();
+  const { confirmProps, requestConfirm } = useConfirmDialog();
 
   useEffect(() => {
     try {
@@ -147,14 +111,6 @@ export function JobsPage({
     return () => mq.removeEventListener('change', onChange);
   }, []);
 
-  const pushToast = (kind: 'success' | 'error', text: string) => {
-    const id = Date.now() + Math.floor(Math.random() * 1000);
-    setToasts((prev) => [...prev, { id, kind, text }]);
-    setTimeout(() => {
-      setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4500);
-  };
-
   const setAndRememberView = (mode: ViewMode) => {
     setViewMode(mode);
     try {
@@ -164,18 +120,26 @@ export function JobsPage({
     }
   };
 
-  const load = () =>
-    Promise.all([
-      apiFetch<JobOrder[]>('/api/jobs'),
-      apiFetch<Customer[]>('/api/customers'),
-    ]).then(([j, c]) => {
+  const load = async () => {
+    if (!dataLoaded) setLoading(true);
+    try {
+      const [j, c] = await Promise.all([
+        apiFetch<JobOrder[]>('/api/jobs'),
+        apiFetch<Customer[]>('/api/customers'),
+      ]);
       setRows(j);
       setCustomers(c);
       setDataLoaded(true);
-    });
+    } catch (err: any) {
+      showError(`Failed to load job orders: ${err?.message || 'Error'}`);
+    } finally {
+      setLoading(false);
+    }
+  };
 
   useEffect(() => {
-    load();
+    void load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshTick]);
 
   const openCreate = () => {
@@ -197,21 +161,27 @@ export function JobsPage({
     }
   }, [openJobId, rows]);
 
-  const handleDelete = async (j: JobOrder) => {
-    if (!confirm(`Soft-delete job "${j.job_no}"? Admin can restore it later from Trash.`)) return;
-    try {
-      await apiFetch(`/api/jobs/${j.id}`, { method: 'DELETE' });
-      pushToast('success', `Moved ${j.job_no} to Trash.`);
-      await load();
-    } catch (err: any) {
-      pushToast('error', err.message || 'Failed to delete job.');
-    }
+  const handleDelete = (j: JobOrder) => {
+    requestConfirm({
+      title: 'Delete Job Order?',
+      message: `Are you sure you want to move job "${j.job_no}" (${j.customer_name || 'Customer'}) to Trash? Admin can restore it later.`,
+      confirmLabel: 'Move to Trash',
+      tone: 'danger',
+      onConfirm: async () => {
+        try {
+          await apiFetch(`/api/jobs/${j.id}`, { method: 'DELETE' });
+          showSuccess(`Job ${j.job_no} moved to Trash`);
+          await load();
+        } catch (err: any) {
+          showError(`Failed to delete: ${err?.message || 'Error'}`);
+        }
+      },
+    });
   };
 
   const handleStatusChange = async (job: JobOrder, nextStatus: JobStatus) => {
     if (job.status === nextStatus) return;
     const prevRows = rows;
-    const prevStatus = job.status;
 
     setRows((cur) => cur.map((r) => (r.id === job.id ? { ...r, status: nextStatus } : r)));
     if (nextStatus === 'Delivered' || nextStatus === 'Paid') {
@@ -223,11 +193,11 @@ export function JobsPage({
         method: 'PUT',
         body: JSON.stringify({ status: nextStatus }),
       });
-      pushToast('success', `${job.job_no}: ${prevStatus} → ${nextStatus}`);
+      showSuccess(`${job.job_no} moved to ${nextStatus}`);
       await load();
     } catch (err: any) {
       setRows(prevRows);
-      pushToast('error', `Could not update ${job.job_no}: ${err.message || 'Save failed'}`);
+      showError(`Failed to save: ${err?.message || 'Could not update job status'}`);
     }
   };
 
@@ -279,6 +249,9 @@ export function JobsPage({
     try {
       const { exportFilteredJobsCsv } = await import('../utils/listExport.ts');
       exportFilteredJobsCsv(filtered);
+      showSuccess('Filtered jobs CSV exported');
+    } catch (err: any) {
+      showError(`Failed to export CSV: ${err?.message || 'Error'}`);
     } finally {
       setExporting(false);
     }
@@ -289,6 +262,9 @@ export function JobsPage({
     try {
       const { exportFilteredJobsExcel } = await import('../utils/listExport.ts');
       await exportFilteredJobsExcel(filtered);
+      showSuccess('Filtered jobs Excel exported');
+    } catch (err: any) {
+      showError(`Failed to export Excel: ${err?.message || 'Error'}`);
     } finally {
       setExporting(false);
     }
@@ -323,19 +299,19 @@ export function JobsPage({
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder="Search job no, customer, paper..."
-              className="w-full pl-9 pr-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg"
+              className="w-full pl-9 pr-3 py-1.5 text-sm bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg"
             />
           </div>
 
           {/* Kanban / Table View Toggle */}
-          <div className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5 shrink-0">
+          <div className="inline-flex rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5 shrink-0">
             <button
               type="button"
               onClick={() => setAndRememberView('kanban')}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
                 viewMode === 'kanban'
                   ? 'bg-indigo-700 text-white'
-                  : 'text-slate-700 hover:bg-slate-100'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
             >
               <Columns3 className="w-3.5 h-3.5" /> Board
@@ -346,7 +322,7 @@ export function JobsPage({
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-colors ${
                 viewMode === 'table'
                   ? 'bg-indigo-700 text-white'
-                  : 'text-slate-700 hover:bg-slate-100'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
               }`}
             >
               <Table2 className="w-3.5 h-3.5" /> Table
@@ -361,7 +337,7 @@ export function JobsPage({
                 type="button"
                 disabled={exporting}
                 onClick={() => void handleExportCsv()}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50"
               >
                 <Download className="w-3.5 h-3.5" /> CSV
               </button>
@@ -369,7 +345,7 @@ export function JobsPage({
                 type="button"
                 disabled={exporting}
                 onClick={() => void handleExportExcel()}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-50"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50"
               >
                 <Download className="w-3.5 h-3.5" /> Excel
               </button>
@@ -385,8 +361,8 @@ export function JobsPage({
         </div>
       </div>
 
-      {/* Date, Status & Quote Filters (shared across Board & Table views) */}
-      <div className="bg-white border border-slate-200 rounded-xl p-3 sm:p-4 space-y-3 text-xs">
+      {/* Date, Status & Quote Filters */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 sm:p-4 space-y-3 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5">
             {DATE_PRESETS.map((p) => {
@@ -403,7 +379,7 @@ export function JobsPage({
                   className={`px-2.5 py-1 rounded-lg font-medium border transition-colors ${
                     isSelected
                       ? 'bg-indigo-600 text-white border-indigo-600'
-                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                      : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700'
                   }`}
                 >
                   {p.label}
@@ -416,7 +392,7 @@ export function JobsPage({
             <button
               type="button"
               onClick={clearFilters}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700"
             >
               <RotateCcw className="w-3.5 h-3.5" /> Clear filters
             </button>
@@ -425,12 +401,12 @@ export function JobsPage({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 items-end">
           <div>
-            <label className="block text-[11px] font-medium text-slate-600 mb-1">Filter By</label>
+            <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">Filter By</label>
             <select
               value={dateField}
               onChange={(e) => setDateField(e.target.value as JobDateField)}
               aria-label="Date field"
-              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+              className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg"
             >
               <option value="job_date">Job Date</option>
               <option value="delivery_date">Delivery Date</option>
@@ -438,7 +414,7 @@ export function JobsPage({
           </div>
 
           <div>
-            <label className="block text-[11px] font-medium text-slate-600 mb-1">
+            <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
               From Date {fromDate ? `(${formatDDMMYYYY(fromDate)})` : ''}
             </label>
             <input
@@ -446,12 +422,12 @@ export function JobsPage({
               value={fromDate}
               onChange={(e) => setFromDate(e.target.value)}
               aria-label="From Date"
-              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+              className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg"
             />
           </div>
 
           <div>
-            <label className="block text-[11px] font-medium text-slate-600 mb-1">
+            <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
               To Date {toDate ? `(${formatDDMMYYYY(toDate)})` : ''}
             </label>
             <input
@@ -459,17 +435,17 @@ export function JobsPage({
               value={toDate}
               onChange={(e) => setToDate(e.target.value)}
               aria-label="To Date"
-              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+              className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg"
             />
           </div>
 
           <div>
-            <label className="block text-[11px] font-medium text-slate-600 mb-1">Status</label>
+            <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">Status</label>
             <select
               value={statusFilter}
               onChange={(e) => setStatusFilter(e.target.value)}
               aria-label="Status"
-              className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+              className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg"
             >
               <option value="all">All</option>
               {JOB_STATUSES.map((s) => (
@@ -479,7 +455,7 @@ export function JobsPage({
           </div>
 
           <div className="flex items-center h-[34px]">
-            <label className="inline-flex items-center gap-2 cursor-pointer select-none text-xs font-medium text-slate-700">
+            <label className="inline-flex items-center gap-2 cursor-pointer select-none text-xs font-medium text-slate-700 dark:text-slate-200">
               <input
                 type="checkbox"
                 checked={hideQuotes}
@@ -493,32 +469,32 @@ export function JobsPage({
       </div>
 
       {/* Filtered Totals Bar */}
-      <div className="bg-white border border-slate-200 rounded-xl p-3 grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
         <div>
-          <div className="text-[11px] text-slate-500">Filtered Jobs</div>
-          <div className="text-sm font-bold font-mono text-slate-900 mt-0.5">{totals.count}</div>
+          <div className="text-[11px] text-slate-500 dark:text-slate-400">Filtered Jobs</div>
+          <div className="text-sm font-bold font-mono text-slate-900 dark:text-slate-100 mt-0.5">{totals.count}</div>
         </div>
         <div>
-          <div className="text-[11px] text-slate-500">Amount (Before GST)</div>
-          <div className="text-sm font-bold font-mono text-slate-900 mt-0.5">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400">Amount (Before GST)</div>
+          <div className="text-sm font-bold font-mono text-slate-900 dark:text-slate-100 mt-0.5">
             {formatINR(totals.amountBeforeGst)}
           </div>
         </div>
         <div>
-          <div className="text-[11px] text-slate-500">Total GST</div>
-          <div className="text-sm font-bold font-mono text-slate-900 mt-0.5">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400">Total GST</div>
+          <div className="text-sm font-bold font-mono text-slate-900 dark:text-slate-100 mt-0.5">
             {formatINR(totals.gstAmount)}
           </div>
         </div>
         <div>
-          <div className="text-[11px] text-slate-500">Grand Total</div>
-          <div className="text-sm font-bold font-mono text-indigo-700 mt-0.5">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400">Grand Total</div>
+          <div className="text-sm font-bold font-mono text-indigo-700 dark:text-indigo-400 mt-0.5">
             {formatINR(totals.grandTotal)}
           </div>
         </div>
         <div className="col-span-2 sm:col-span-1">
-          <div className="text-[11px] text-slate-500">Balance Due</div>
-          <div className="text-sm font-bold font-mono text-amber-700 mt-0.5">
+          <div className="text-[11px] text-slate-500 dark:text-slate-400">Balance Due</div>
+          <div className="text-sm font-bold font-mono text-amber-700 dark:text-amber-400 mt-0.5">
             {formatINR(totals.balanceDue)}
           </div>
         </div>
@@ -526,8 +502,8 @@ export function JobsPage({
 
       {/* Kanban 60-day filter bar */}
       {viewMode === 'kanban' && !fromDate && !toDate && statusFilter !== 'Delivered' && statusFilter !== 'Paid' && (
-        <div className="bg-white border border-slate-200 rounded-xl px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="text-slate-600">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="text-slate-600 dark:text-slate-300">
             <span className="hidden md:inline">Drag cards across columns to update status (auto-logged to Live Activity). </span>
             <span className="md:hidden">Use the status dropdown on any card to move it. </span>
             <span>
@@ -541,7 +517,7 @@ export function JobsPage({
           <button
             type="button"
             onClick={() => setShowAllCompleted((v) => !v)}
-            className="px-2.5 py-1 text-xs font-medium text-indigo-700 bg-indigo-50 border border-indigo-200 rounded-lg hover:bg-indigo-100"
+            className="px-2.5 py-1 text-xs font-medium text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 rounded-lg hover:bg-indigo-100 dark:hover:bg-indigo-900"
           >
             {showAllCompleted
               ? 'Show last 60 days only'
@@ -550,11 +526,23 @@ export function JobsPage({
         </div>
       )}
 
-      {/* KANBAN BOARD VIEW */}
-      {viewMode === 'kanban' ? (
+      {loading ? (
+        viewMode === 'kanban' ? <KanbanSkeleton /> : <TableSkeleton rows={6} cols={6} />
+      ) : rows.length === 0 ? (
+        <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <EmptyState
+            icon={<Briefcase className="w-5 h-5" />}
+            title="No job orders yet"
+            description="Create your first job order to track quotes, production, delivery, and GST billing."
+            actionLabel="+ New Job Order"
+            onAction={openCreate}
+          />
+        </div>
+      ) : viewMode === 'kanban' ? (
+        /* KANBAN BOARD VIEW */
         <div className="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-5 gap-3 items-start">
           {JOB_STATUSES.map((status) => {
-            const style = COLUMN_STYLES[status];
+            const style = JOB_STATUS_STYLES[status];
             const isArchiveCol = status === 'Delivered' || status === 'Paid';
             const allInCol = filtered.filter((j) => j.status === status);
             const colJobs =
@@ -591,21 +579,24 @@ export function JobsPage({
                     void handleStatusChange(job, status);
                   }
                 }}
-                className={`bg-slate-50 border border-slate-200 rounded-xl flex flex-col min-h-[260px] transition-all ${
+                className={`bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-xl flex flex-col min-h-[260px] transition-all ${
                   isDropActive ? style.dropRing : ''
                 }`}
               >
                 <div className={`px-3 py-2.5 border-b rounded-t-xl ${style.headerBg}`}>
                   <div className="flex items-center justify-between gap-2">
-                    <span className={`text-xs font-bold ${style.headerText}`}>{status}</span>
-                    <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold ${style.badge}`}>
+                    <span className={`text-xs font-bold inline-flex items-center gap-1.5 ${style.headerText}`}>
+                      <span className={`w-2 h-2 rounded-full ${style.dot}`} aria-hidden="true" />
+                      {status}
+                    </span>
+                    <span className={`px-2 py-0.5 rounded-full text-[11px] font-semibold border ${style.badge}`}>
                       {colJobs.length}
                       {isArchiveCol && apply60DayCutoff && allInCol.length > colJobs.length
                         ? `/${allInCol.length}`
                         : ''}
                     </span>
                   </div>
-                  <div className="text-[11px] font-mono text-slate-600 mt-0.5">
+                  <div className="text-[11px] font-mono text-slate-600 dark:text-slate-300 mt-0.5">
                     {formatINR(colTotal)}
                   </div>
                 </div>
@@ -628,45 +619,45 @@ export function JobsPage({
                         setDraggingJobId(null);
                         setDragOverStatus(null);
                       }}
-                      className={`bg-white border border-slate-200 rounded-lg p-3 shadow-xs space-y-2 transition-opacity ${
-                        isDesktop ? 'cursor-grab active:cursor-grabbing hover:border-indigo-300' : ''
+                      className={`bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-3 shadow-xs space-y-2 transition-opacity ${
+                        isDesktop ? 'cursor-grab active:cursor-grabbing hover:border-indigo-400' : ''
                       } ${draggingJobId === j.id ? 'opacity-50' : ''}`}
                     >
                       <div className="flex items-center justify-between gap-1.5">
                         <div className="flex items-center gap-1 min-w-0">
-                          {isDesktop && <GripVertical className="w-3.5 h-3.5 text-slate-300 shrink-0" />}
+                          {isDesktop && <GripVertical className="w-3.5 h-3.5 text-slate-300 dark:text-slate-600 shrink-0" />}
                           <button
                             type="button"
                             onClick={() => onOpenJobDetail(j.id)}
-                            className="font-mono text-[11px] font-bold text-indigo-800 hover:underline truncate text-left"
+                            className="font-mono text-[11px] font-bold text-indigo-800 dark:text-indigo-300 hover:underline truncate text-left"
                           >
                             {j.job_no}
                           </button>
                         </div>
-                        <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                        <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400 shrink-0">
                           Due {formatDDMMYYYY(j.delivery_date)}
                         </span>
                       </div>
 
                       <div>
-                        <div className="text-xs font-semibold text-slate-900 truncate">{j.customer_name}</div>
-                        <div className="text-xs text-slate-600 line-clamp-2 mt-0.5">{j.description}</div>
+                        <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">{j.customer_name}</div>
+                        <div className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2 mt-0.5">{j.description}</div>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-                        <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">
+                        <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-medium">
                           {j.product_type}
                         </span>
-                        <span className="text-slate-500 font-mono">
+                        <span className="text-slate-500 dark:text-slate-400 font-mono">
                           Qty {j.quantity.toLocaleString('en-IN')}
                         </span>
                       </div>
 
-                      <div className="flex items-center justify-between pt-1.5 border-t border-slate-100 text-xs">
+                      <div className="flex items-center justify-between pt-1.5 border-t border-slate-100 dark:border-slate-800 text-xs">
                         <div>
-                          <div className="font-mono font-bold text-slate-900">{formatINR(j.total)}</div>
+                          <div className="font-mono font-bold text-slate-900 dark:text-slate-100">{formatINR(j.total)}</div>
                           {(j.balance_due || 0) > 0 && (
-                            <div className="text-[10px] font-mono text-amber-700">
+                            <div className="text-[10px] font-mono text-amber-700 dark:text-amber-400">
                               Bal {formatINR(j.balance_due)}
                             </div>
                           )}
@@ -676,7 +667,7 @@ export function JobsPage({
                             type="button"
                             onClick={() => onOpenHistory('job_orders', j.id, j.job_no)}
                             title="Change History"
-                            className="p-1 text-slate-500 hover:bg-slate-100 rounded"
+                            className="p-1 text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
                           >
                             <History className="w-3.5 h-3.5" />
                           </button>
@@ -684,7 +675,7 @@ export function JobsPage({
                             type="button"
                             onClick={() => openEdit(j)}
                             title="Edit"
-                            className="p-1 text-indigo-700 hover:bg-indigo-50 rounded"
+                            className="p-1 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950 rounded"
                           >
                             <Pencil className="w-3.5 h-3.5" />
                           </button>
@@ -693,7 +684,7 @@ export function JobsPage({
                               type="button"
                               onClick={() => handleDelete(j)}
                               title="Soft Delete"
-                              className="p-1 text-red-600 hover:bg-red-50 rounded"
+                              className="p-1 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950 rounded"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -703,13 +694,13 @@ export function JobsPage({
 
                       {/* Mobile status selector instead of drag-and-drop */}
                       <div className="md:hidden pt-1">
-                        <label className="block text-[10px] font-medium text-slate-500 mb-0.5">
+                        <label className="block text-[10px] font-medium text-slate-500 dark:text-slate-400 mb-0.5">
                           Move Status
                         </label>
                         <select
                           value={j.status}
                           onChange={(e) => void handleStatusChange(j, e.target.value as JobStatus)}
-                          className="w-full px-2 py-1 text-xs border border-slate-300 rounded-md bg-white"
+                          className="w-full px-2 py-1 text-xs border border-slate-300 dark:border-slate-700 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100"
                         >
                           {JOB_STATUSES.map((st) => (
                             <option key={st} value={st}>{st}</option>
@@ -720,7 +711,7 @@ export function JobsPage({
                   ))}
 
                   {colJobs.length === 0 && (
-                    <div className="py-8 text-center text-[11px] text-slate-400 border border-dashed border-slate-200 rounded-lg">
+                    <div className="py-8 text-center text-[11px] text-slate-400 dark:text-slate-500 border border-dashed border-slate-200 dark:border-slate-700 rounded-lg">
                       No jobs in {status}
                     </div>
                   )}
@@ -729,12 +720,22 @@ export function JobsPage({
             );
           })}
         </div>
+      ) : filtered.length === 0 ? (
+        <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <EmptyState
+            icon={<Briefcase className="w-5 h-5" />}
+            title="No job orders match these filters"
+            description="Try widening your date range, changing the status filter, or clearing active filters."
+            actionLabel={hasActiveFilters ? 'Clear filters' : '+ New Job Order'}
+            onAction={hasActiveFilters ? clearFilters : openCreate}
+          />
+        </div>
       ) : (
         /* TABLE VIEW */
-        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
-              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase">
+              <thead className="bg-slate-50 dark:bg-slate-800/80 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 uppercase">
                 <tr>
                   <th className="px-4 py-3">Job No / Date</th>
                   <th className="px-4 py-3">Customer &amp; Job</th>
@@ -746,42 +747,40 @@ export function JobsPage({
                   <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {filtered.map((j) => (
-                  <tr key={j.id} className="hover:bg-slate-50">
+                  <tr key={j.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/60">
                     <td className="px-4 py-3">
                       <button
                         type="button"
                         onClick={() => onOpenJobDetail(j.id)}
-                        className="font-mono font-semibold text-indigo-800 hover:underline text-left"
+                        className="font-mono font-semibold text-indigo-800 dark:text-indigo-300 hover:underline text-left"
                       >
                         {j.job_no}
                       </button>
-                      <div className="text-slate-500 font-mono">{formatDDMMYYYY(j.job_date)}</div>
+                      <div className="text-slate-500 dark:text-slate-400 font-mono">{formatDDMMYYYY(j.job_date)}</div>
                     </td>
                     <td className="px-4 py-3">
-                      <div className="font-semibold text-slate-900">{j.customer_name}</div>
-                      <div className="text-slate-700">{j.description}</div>
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">{j.customer_name}</div>
+                      <div className="text-slate-700 dark:text-slate-300">{j.description}</div>
                     </td>
                     <td className="px-4 py-3">
-                      <div className="font-medium text-slate-800">{j.product_type}</div>
-                      <div className="text-slate-500">{[j.size, j.material].filter(Boolean).join(' · ') || '-'}</div>
+                      <div className="font-medium text-slate-800 dark:text-slate-200">{j.product_type}</div>
+                      <div className="text-slate-500 dark:text-slate-400">{[j.size, j.material].filter(Boolean).join(' · ') || '-'}</div>
                     </td>
                     <td className="px-4 py-3 text-right font-mono">
                       <div>{j.quantity.toLocaleString('en-IN')} × {formatINR(j.rate)}</div>
-                      <div className="text-slate-500">GST {j.gst_percent}%</div>
+                      <div className="text-slate-500 dark:text-slate-400">GST {j.gst_percent}%</div>
                     </td>
-                    <td className="px-4 py-3 text-right font-mono font-semibold text-slate-900">
+                    <td className="px-4 py-3 text-right font-mono font-semibold text-slate-900 dark:text-slate-100">
                       {formatINR(j.total)}
                     </td>
-                    <td className="px-4 py-3 text-right font-mono font-semibold text-amber-700">
+                    <td className="px-4 py-3 text-right font-mono font-semibold text-amber-700 dark:text-amber-400">
                       {formatINR(j.balance_due)}
                     </td>
-                    <td className="px-4 py-3">
-                      <div className="font-mono text-slate-600">{formatDDMMYYYY(j.delivery_date)}</div>
-                      <span className={`inline-block mt-0.5 px-2 py-0.5 rounded-full text-[11px] font-medium ${COLUMN_STYLES[j.status].badge}`}>
-                        {j.status}
-                      </span>
+                    <td className="px-4 py-3 space-y-1">
+                      <div className="font-mono text-slate-600 dark:text-slate-300">{formatDDMMYYYY(j.delivery_date)}</div>
+                      <StatusBadge status={j.status} />
                     </td>
                     <td className="px-4 py-3 text-right">
                       <div className="inline-flex items-center gap-1">
@@ -789,7 +788,7 @@ export function JobsPage({
                           type="button"
                           onClick={() => onOpenHistory('job_orders', j.id, j.job_no)}
                           title="Change History"
-                          className="p-1.5 text-slate-600 hover:bg-slate-100 rounded"
+                          className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded"
                         >
                           <History className="w-3.5 h-3.5" />
                         </button>
@@ -797,7 +796,7 @@ export function JobsPage({
                           type="button"
                           onClick={() => openEdit(j)}
                           title="Edit"
-                          className="p-1.5 text-indigo-700 hover:bg-indigo-50 rounded"
+                          className="p-1.5 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950 rounded"
                         >
                           <Pencil className="w-3.5 h-3.5" />
                         </button>
@@ -806,7 +805,7 @@ export function JobsPage({
                             type="button"
                             onClick={() => handleDelete(j)}
                             title="Soft Delete"
-                            className="p-1.5 text-red-600 hover:bg-red-50 rounded"
+                            className="p-1.5 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950 rounded"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -815,13 +814,6 @@ export function JobsPage({
                     </td>
                   </tr>
                 ))}
-                {filtered.length === 0 && (
-                  <tr>
-                    <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
-                      No job orders found.
-                    </td>
-                  </tr>
-                )}
               </tbody>
             </table>
           </div>
@@ -836,40 +828,12 @@ export function JobsPage({
         userRole={role}
         customers={customers}
         onSaved={({ mode, jobNo }) => {
-          pushToast('success', mode === 'edit' ? `Updated ${jobNo || 'job order'}.` : `Created job ${jobNo}.`);
+          showSuccess(mode === 'edit' ? `Job ${jobNo || ''} updated`.trim() : `Job ${jobNo || ''} created`.trim());
           void load();
         }}
       />
 
-      {/* Toast stack */}
-      {toasts.length > 0 && (
-        <div className="fixed bottom-4 right-4 z-50 space-y-2 max-w-sm">
-          {toasts.map((t) => (
-            <div
-              key={t.id}
-              className={`flex items-center gap-2 px-3.5 py-2.5 rounded-lg shadow-lg border text-xs font-medium ${
-                t.kind === 'error'
-                  ? 'bg-red-50 border-red-300 text-red-800'
-                  : 'bg-slate-900 border-slate-800 text-white'
-              }`}
-            >
-              {t.kind === 'error' ? (
-                <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
-              ) : (
-                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
-              )}
-              <span className="flex-1">{t.text}</span>
-              <button
-                type="button"
-                onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
-                className="opacity-70 hover:opacity-100"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          ))}
-        </div>
-      )}
+      <ConfirmDialog {...confirmProps} />
     </div>
   );
 }
