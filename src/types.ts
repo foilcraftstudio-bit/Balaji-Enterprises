@@ -19,6 +19,7 @@ export interface BusinessSettings {
   default_hsn_sac: string;
   bank_details: string;
   invoice_terms: string;
+  logo_data_url?: string;
   updated_at: string;
 }
 

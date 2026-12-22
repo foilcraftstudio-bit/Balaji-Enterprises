@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
-import { Building2, Database, Download, Plus, Save, Shield, UserCheck } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Building2, Database, Download, Image as ImageIcon, Plus, Save, Shield, Trash2, Upload, UserCheck } from 'lucide-react';
+import { ConfirmDialog, useConfirmDialog } from '../components/ConfirmDialog.tsx';
 import { TableSkeleton } from '../components/Skeleton.tsx';
 import { useToast } from '../components/ToastProvider.tsx';
 import type { BusinessSettings } from '../types.ts';
@@ -38,10 +39,15 @@ export function AdminSettingsPage() {
     invoice_terms: '',
   });
   const [savingSettings, setSavingSettings] = useState(false);
+  const [logoDataUrl, setLogoDataUrl] = useState('');
+  const [logoPreviewFailed, setLogoPreviewFailed] = useState(false);
+  const [savingLogo, setSavingLogo] = useState(false);
+  const logoInputRef = useRef<HTMLInputElement>(null);
   const [loading, setLoading] = useState(true);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
   const { showSuccess, showError } = useToast();
+  const { confirmProps, requestConfirm } = useConfirmDialog();
 
   const [newUser, setNewUser] = useState({
     username: '',
@@ -71,6 +77,8 @@ export function AdminSettingsPage() {
           bank_details: s.bank_details || '',
           invoice_terms: s.invoice_terms || '',
         });
+        setLogoDataUrl(s.logo_data_url || '');
+        setLogoPreviewFailed(false);
       }
       setBackupsDir(b.backupsDir);
       setFiles(b.files);
@@ -105,6 +113,86 @@ export function AdminSettingsPage() {
     } finally {
       setSavingSettings(false);
     }
+  };
+
+  const handleLogoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const validMime = file.type === 'image/png' || file.type === 'image/jpeg';
+    const validExt = /\.(png|jpe?g)$/i.test(file.name);
+    if (!validMime && !validExt) {
+      const m = 'Logo must be a PNG or JPG image.';
+      setErr(m);
+      showError(m);
+      return;
+    }
+    if (file.size > 300 * 1024) {
+      const m = 'Logo image must be 300 KB or smaller.';
+      setErr(m);
+      showError(m);
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      if (!result) {
+        showError('Failed to read selected image file.');
+        return;
+      }
+      setSavingLogo(true);
+      setErr('');
+      setMsg('');
+      try {
+        const updated = await apiFetch<BusinessSettings>('/api/settings/logo', {
+          method: 'PUT',
+          body: JSON.stringify({ logo_data_url: result }),
+        });
+        setLogoDataUrl(updated.logo_data_url || result);
+        setLogoPreviewFailed(false);
+        setMsg('Business logo updated and recorded in the Audit Log.');
+        showSuccess('Logo updated');
+      } catch (uploadErr: any) {
+        const m = uploadErr?.message || 'Failed to upload logo';
+        setErr(m);
+        showError(`Failed to upload logo: ${m}`);
+      } finally {
+        setSavingLogo(false);
+      }
+    };
+    reader.onerror = () => {
+      showError('Failed to read image file.');
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleRemoveLogo = () => {
+    requestConfirm({
+      title: 'Remove Business Logo?',
+      message: 'Are you sure you want to remove the business logo from printed GST Invoices and Job Tickets?',
+      confirmLabel: 'Remove Logo',
+      tone: 'danger',
+      onConfirm: async () => {
+        setSavingLogo(true);
+        setErr('');
+        setMsg('');
+        try {
+          await apiFetch<BusinessSettings>('/api/settings/logo', { method: 'DELETE' });
+          setLogoDataUrl('');
+          setLogoPreviewFailed(false);
+          setMsg('Business logo removed and recorded in the Audit Log.');
+          showSuccess('Logo removed');
+        } catch (delErr: any) {
+          const m = delErr?.message || 'Failed to remove logo';
+          setErr(m);
+          showError(`Failed to remove logo: ${m}`);
+        } finally {
+          setSavingLogo(false);
+        }
+      },
+    });
   };
 
   const handleBackupNow = async () => {
@@ -297,6 +385,65 @@ export function AdminSettingsPage() {
                 className={inputCls}
               />
             </div>
+
+            <div className="sm:col-span-2 pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
+              <div>
+                <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Business Logo for GST Invoice &amp; Job Ticket (PNG or JPG, max 300 KB)
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  Stored inside the database so it is included in daily backups. Printed at max 25 mm height beside the business name.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="w-40 h-16 rounded-lg border border-slate-200 dark:border-slate-700 bg-white flex items-center justify-center p-1.5 overflow-hidden">
+                  {logoDataUrl && !logoPreviewFailed ? (
+                    <img
+                      src={logoDataUrl}
+                      alt="Business logo preview"
+                      onError={() => setLogoPreviewFailed(true)}
+                      className="max-h-full max-w-full object-contain"
+                    />
+                  ) : (
+                    <div className="flex items-center gap-1.5 text-[11px] text-slate-400">
+                      <ImageIcon className="w-4 h-4" />
+                      <span>No logo uploaded</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    ref={logoInputRef}
+                    type="file"
+                    accept=".png,.jpg,.jpeg,image/png,image/jpeg"
+                    onChange={handleLogoFileChange}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    disabled={savingLogo}
+                    onClick={() => logoInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-700 disabled:opacity-50"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    {savingLogo ? 'Uploading...' : logoDataUrl ? 'Replace Logo' : 'Upload Logo'}
+                  </button>
+
+                  {logoDataUrl && (
+                    <button
+                      type="button"
+                      disabled={savingLogo}
+                      onClick={handleRemoveLogo}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 dark:text-red-300 border border-red-200 dark:border-red-800 rounded-lg hover:bg-red-50 dark:hover:bg-red-950 disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Remove Logo
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
           </div>
 
           <div className="flex justify-end pt-2 border-t border-slate-200 dark:border-slate-700">
@@ -429,6 +576,8 @@ export function AdminSettingsPage() {
           </div>
         </div>
       </div>
+
+      <ConfirmDialog {...confirmProps} />
     </div>
   );
 }

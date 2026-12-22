@@ -1379,4 +1379,287 @@ describe('Murugan Enterprise CRM — Full 4-Phase Verification', () => {
       (globalThis as any).document = prevDocument;
     }
   });
+
+  test('Item 7: Admin-only logo upload/delete, header-byte & 300KB checks, zero image data in audit_log/SSE, and invoice/ticket markup with & without logo', async () => {
+    // 1x1 valid PNG bytes (magic header + valid IHDR/IDAT/IEND or valid PNG signature + payload)
+    const pngBytes = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.from('ITEM7_PNG_MARKER_PAYLOAD_123456'),
+    ]);
+    const pngB64 = pngBytes.toString('base64');
+    const pngDataUrl = `data:image/png;base64,${pngB64}`;
+
+    const jpgBytes = Buffer.concat([
+      Buffer.from([0xff, 0xd8, 0xff, 0xe0]),
+      Buffer.from('ITEM7_JPG_MARKER_PAYLOAD_987654'),
+    ]);
+    const jpgB64 = jpgBytes.toString('base64');
+    const jpgDataUrl = `data:image/jpeg;base64,${jpgB64}`;
+
+    // 1. Staff cannot upload or remove logo
+    const staffUpload = await apiJson('/api/settings/logo', staffCookie, {
+      method: 'PUT',
+      body: JSON.stringify({ logo_data_url: pngDataUrl }),
+    });
+    assert.equal(staffUpload.status, 403);
+
+    const staffDelete = await apiJson('/api/settings/logo', staffCookie, {
+      method: 'DELETE',
+    });
+    assert.equal(staffDelete.status, 403);
+
+    // 2. Reject fake PNG header bytes and > 300 KB files
+    const fakePng = `data:image/png;base64,${Buffer.from('NOT_A_REAL_PNG_FILE').toString('base64')}`;
+    const badHeaderRes = await apiJson('/api/settings/logo', adminCookie, {
+      method: 'PUT',
+      body: JSON.stringify({ logo_data_url: fakePng }),
+    });
+    assert.equal(badHeaderRes.status, 400);
+
+    const oversizedBytes = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      Buffer.alloc(300 * 1024 + 1, 0x41),
+    ]);
+    const oversizedRes = await apiJson('/api/settings/logo', adminCookie, {
+      method: 'PUT',
+      body: JSON.stringify({ logo_data_url: `data:image/png;base64,${oversizedBytes.toString('base64')}` }),
+    });
+    assert.equal(oversizedRes.status, 400);
+
+    // 3. Open Live SSE stream to verify logo audit events broadcast with username & no image data
+    const abort = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/activity/stream`, {
+      headers: { Cookie: adminCookie },
+      signal: abort.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let sseBuffer = '';
+
+    const readSseUntil = async (needle: string) => {
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        sseBuffer += decoder.decode(value, { stream: true });
+        if (sseBuffer.includes(needle)) return true;
+      }
+      return false;
+    };
+
+    // 4. Upload PNG logo -> verify GET /api/settings returns it + SSE receives 'logo updated'
+    const up1 = await apiJson('/api/settings/logo', adminCookie, {
+      method: 'PUT',
+      body: JSON.stringify({ logo_data_url: pngDataUrl }),
+    });
+    assert.equal(up1.status, 200);
+    assert.equal(up1.body.logo_data_url, pngDataUrl);
+
+    const gotSseLogo = await readSseUntil('logo updated');
+    abort.abort();
+    assert.equal(gotSseLogo, true);
+    assert.equal(sseBuffer.includes(pngB64), false);
+    assert.equal(sseBuffer.includes('data:image'), false);
+
+    // 5. Replace with JPG logo
+    const up2 = await apiJson('/api/settings/logo', adminCookie, {
+      method: 'PUT',
+      body: JSON.stringify({ logo_data_url: jpgDataUrl }),
+    });
+    assert.equal(up2.status, 200);
+    assert.equal(up2.body.logo_data_url, jpgDataUrl);
+
+    // 6. Save other settings while logo exists -> logo remains intact & trigger does NOT log image data
+    const saveOther = await apiJson('/api/settings', adminCookie, {
+      method: 'PUT',
+      body: JSON.stringify({
+        business_name: 'Balaji Enterprises',
+        phone: '+91 98200 55555',
+        state_code: '27',
+      }),
+    });
+    assert.equal(saveOther.status, 200);
+    assert.equal(saveOther.body.logo_data_url, jpgDataUrl);
+
+    const getRes = await apiJson('/api/settings', staffCookie);
+    assert.equal(getRes.status, 200);
+    assert.equal(getRes.body.logo_data_url, jpgDataUrl);
+
+    // 7. Remove logo
+    const delRes = await apiJson('/api/settings/logo', adminCookie, { method: 'DELETE' });
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.body.logo_data_url, '');
+
+    // 8. Verify audit_log has 'logo updated' and 'logo removed' by 'admin' and NEVER contains any image data
+    const db = getDb();
+    const allAuditRows = db.prepare('SELECT * FROM audit_log ORDER BY id ASC').all() as Array<any>;
+    for (const row of allAuditRows) {
+      const joined = `${row.old_value ?? ''}|${row.new_value ?? ''}|${row.summary ?? ''}`;
+      assert.equal(joined.includes('data:image'), false, 'audit_log must never contain data URL');
+      assert.equal(joined.includes(pngB64), false, 'audit_log must never contain PNG base64');
+      assert.equal(joined.includes(jpgB64), false, 'audit_log must never contain JPG base64');
+    }
+
+    const logoHistory = await apiJson('/api/history/settings/1', adminCookie);
+    const logoEntries = logoHistory.body.filter((h: any) => h.field_name === 'logo');
+    assert.equal(logoEntries.length, 3); // upload PNG, replace JPG, remove
+    assert.ok(logoEntries.every((e: any) => e.username === 'admin'));
+    assert.equal(logoEntries[0].new_value, 'logo removed');
+    assert.equal(logoEntries[1].new_value, 'logo updated');
+    assert.equal(logoEntries[2].new_value, 'logo updated');
+
+    // 9. Invoice & Job Ticket markup WITH and WITHOUT logo (and unchanged in dark mode)
+    const sampleJob = {
+      id: 1,
+      job_no: 'JOB-2026-0001',
+      invoice_no: 'INV/26-27/0001',
+      hsn_sac: '4911',
+      place_of_supply: '27',
+      job_date: '2026-12-10',
+      customer_id: 1,
+      customer_name: 'Bombay Mithai House',
+      customer_phone: '9820112233',
+      customer_gstin: '27AAACB1234F1Z5',
+      description: 'Gold Foil Sweet Box Sleeves',
+      product_type: 'Foil Stamping' as const,
+      size: '9x4 in',
+      material: '350 GSM Art Card',
+      quantity: 1000,
+      rate: 12,
+      amount: 12000,
+      gst_percent: 18,
+      gst_amount: 2160,
+      total: 14160,
+      delivery_date: '2026-12-15',
+      status: 'Delivered' as const,
+      notes: '',
+    };
+
+    const settingsNoLogo = {
+      id: 1,
+      business_name: 'Balaji Enterprises',
+      trade_name: '',
+      gstin: '27AABCU9603R1ZM',
+      state_code: '27',
+      address: 'Mumbai',
+      phone: '9820011223',
+      email: 'info@balaji.in',
+      default_hsn_sac: '4911',
+      bank_details: 'HDFC',
+      invoice_terms: 'Terms',
+      logo_data_url: '',
+      updated_at: '2026-12-21',
+    };
+
+    const settingsWithLogo = { ...settingsNoLogo, logo_data_url: pngDataUrl };
+
+    const invWithoutLogo = renderToStaticMarkup(
+      React.createElement(PrintableJobDocuments, {
+        mode: 'invoice',
+        job: sampleJob,
+        customer: null,
+        settings: settingsNoLogo,
+        invoiceDateIso: '2026-12-21',
+      })
+    );
+    const invWithLogo = renderToStaticMarkup(
+      React.createElement(PrintableJobDocuments, {
+        mode: 'invoice',
+        job: sampleJob,
+        customer: null,
+        settings: settingsWithLogo,
+        invoiceDateIso: '2026-12-21',
+      })
+    );
+    const ticketWithoutLogo = renderToStaticMarkup(
+      React.createElement(PrintableJobDocuments, {
+        mode: 'ticket',
+        job: sampleJob,
+        customer: null,
+        settings: settingsNoLogo,
+        invoiceDateIso: '2026-12-21',
+      })
+    );
+    const ticketWithLogo = renderToStaticMarkup(
+      React.createElement(PrintableJobDocuments, {
+        mode: 'ticket',
+        job: sampleJob,
+        customer: null,
+        settings: settingsWithLogo,
+        invoiceDateIso: '2026-12-21',
+      })
+    );
+
+    assert.equal(invWithoutLogo.includes('<img'), false);
+    assert.equal(ticketWithoutLogo.includes('<img'), false);
+    assert.ok(invWithLogo.includes('<img'));
+    assert.ok(invWithLogo.includes(pngDataUrl));
+    assert.ok(invWithLogo.includes('max-h-[25mm]'));
+    assert.ok(invWithLogo.includes('Balaji Enterprises'));
+    assert.equal(invWithLogo.includes('dark:'), false);
+    assert.ok(ticketWithLogo.includes('<img'));
+    assert.ok(ticketWithLogo.includes(pngDataUrl));
+    assert.ok(ticketWithLogo.includes('max-h-[25mm]'));
+    assert.equal(ticketWithLogo.includes('dark:'), false);
+
+    // 10. Safe idempotent pre-item7 migration test
+    const pre7Root = fs.mkdtempSync(path.join(os.tmpdir(), 'murugan-crm-pre7-'));
+    const pre7DataDir = path.join(pre7Root, 'data');
+    const pre7BackupsDir = path.join(pre7Root, 'backups');
+    const pre7DbPath = path.join(pre7DataDir, 'crm.db');
+    fs.mkdirSync(pre7DataDir, { recursive: true });
+    fs.mkdirSync(pre7BackupsDir, { recursive: true });
+
+    const prevDbEnv = process.env.CRM_DB_PATH;
+    const prevBackupsEnv = process.env.CRM_BACKUPS_DIR;
+    try {
+      const legacyDb = new DatabaseSync(pre7DbPath);
+      legacyDb.exec(`
+        CREATE TABLE settings (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          business_name TEXT NOT NULL DEFAULT 'Balaji Enterprises',
+          trade_name TEXT NOT NULL DEFAULT '',
+          gstin TEXT NOT NULL DEFAULT '',
+          state_code TEXT NOT NULL DEFAULT '27',
+          address TEXT NOT NULL DEFAULT '',
+          phone TEXT NOT NULL DEFAULT '',
+          email TEXT NOT NULL DEFAULT '',
+          default_hsn_sac TEXT NOT NULL DEFAULT '',
+          bank_details TEXT NOT NULL DEFAULT '',
+          invoice_terms TEXT NOT NULL DEFAULT '',
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO settings (id, business_name, trade_name, state_code, updated_at)
+        VALUES (1, 'Balaji Enterprises', 'Legacy Trade', '27', '2026-12-16');
+      `);
+      legacyDb.close();
+
+      closeDb();
+      process.env.CRM_DB_PATH = pre7DbPath;
+      process.env.CRM_BACKUPS_DIR = pre7BackupsDir;
+
+      const migrated = getDb();
+      initSchema(migrated); // run twice to confirm idempotency
+
+      const pre7Backups = fs.readdirSync(pre7BackupsDir).filter((f) => f.startsWith('crm-pre-item7'));
+      assert.equal(pre7Backups.length, 1);
+
+      const row = migrated.prepare('SELECT business_name, trade_name, logo_data_url FROM settings WHERE id = 1').get() as any;
+      assert.equal(row.business_name, 'Balaji Enterprises');
+      assert.equal(row.trade_name, 'Legacy Trade');
+      assert.equal(row.logo_data_url, '');
+
+      for (let i = 1; i <= 32; i++) {
+        fs.writeFileSync(path.join(pre7BackupsDir, `crm-2026-02-${String(i).padStart(2, '0')}.db`), 'dummy');
+      }
+      pruneOldBackups(30);
+      assert.equal(fs.readdirSync(pre7BackupsDir).some((f) => f.startsWith('crm-pre-item7')), true);
+    } finally {
+      closeDb();
+      process.env.CRM_DB_PATH = prevDbEnv;
+      process.env.CRM_BACKUPS_DIR = prevBackupsEnv;
+      fs.rmSync(pre7Root, { recursive: true, force: true });
+    }
+  });
 });

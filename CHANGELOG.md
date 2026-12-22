@@ -2,6 +2,17 @@
 
 All notable changes for **Murugan Enterprise CRM** are recorded here.
 
+## [1.7.0] - 2026-12-21
+
+### Added
+- **Item 7 — Business Logo on GST Invoice & Job Ticket**:
+  - Added `logo_data_url` column to `settings` in `server/db.ts` with an idempotent `pre-item7` migration (`crm-pre-item7-YYYY-MM-DD.db` backup created before `ALTER TABLE` and preserved across backup pruning).
+  - Added Admin-only `PUT /api/settings/logo` and `DELETE /api/settings/logo` endpoints in `server/routes/core.ts` validating PNG (`89 50 4E 47 0D 0A 1A 0A`) and JPEG (`FF D8 FF`) magic bytes and enforcing a 300 KB decoded image limit, and included `logo_data_url` in `GET /api/settings`.
+  - Updated `trg_settings_au` in `server/db.ts` (`redactedLogoCheck`) so logo uploads/replacements/removals log `field_name = 'logo'` (`'logo updated'` / `'logo removed'`) with the logged-in `username` to `audit_log` and the Live Activity Log SSE stream, without ever storing base64 or `data:image` text in `audit_log`.
+  - Added Admin-only logo upload (PNG/JPG, max 300 KB), white-background preview, and Remove confirmation dialog in `src/pages/AdminSettingsPage.tsx`.
+  - Updated `PrintableJobDocuments.tsx` (`src/components/PrintableJobDocuments.tsx`) and `BusinessSettings` (`src/types.ts`) to render the logo top-left beside the `Balaji Enterprises` header on both the GST Tax Invoice and Job Ticket (`max-h-[25mm]`, preserving aspect ratio, white/black print styling in light and dark modes, identical layout when no logo is set, and `onError` fallback so failed loads show no broken-image icon).
+  - Added automated test coverage in `tests/crm.test.ts` verifying Staff 403 restriction, header-byte & 300 KB checks, zero image data in `audit_log`/SSE across upload/replace/remove and settings saves, idempotent `pre-item7` migration, and printable invoice/ticket markup with and without a logo in dark mode.
+
 ## [1.6.0] - 2026-12-18
 
 ### Frontend Upgrade — Item 6: UI Polish, Toasts, Skeletons, Empty States, Consistent Status Colours, Dark Mode & Confirm Dialogs

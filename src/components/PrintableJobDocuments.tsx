@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import type { BusinessSettings, Customer, JobOrder } from '../types.ts';
 import {
   amountInWordsINR,
@@ -35,6 +36,15 @@ export function PrintableJobDocuments({
   settings: BusinessSettings | null;
   invoiceDateIso?: string;
 }) {
+  const rawLogo = (settings?.logo_data_url || '').trim();
+  const [logoLoadFailed, setLogoLoadFailed] = useState(false);
+
+  useEffect(() => {
+    setLogoLoadFailed(false);
+  }, [rawLogo]);
+
+  const showLogo = Boolean(rawLogo && rawLogo.startsWith('data:image/') && !logoLoadFailed);
+
   const ownStateCode = isValidIndianStateCode(settings?.state_code) ? settings!.state_code.trim() : '';
   const placeOfSupply = derivePlaceOfSupply(job, customer);
   const isIntraState = ownStateCode ? placeOfSupply === ownStateCode : true;
@@ -62,11 +72,27 @@ export function PrintableJobDocuments({
     return (
       <div className="print-only-container bg-white border border-slate-300 rounded-xl p-6 sm:p-8 max-w-[210mm] mx-auto text-slate-900 print:border-0 print:rounded-none print:p-0">
         <div className="border-b-2 border-slate-900 pb-3 flex flex-wrap justify-between items-start gap-2">
-          <div>
-            <div className="text-lg font-bold tracking-tight uppercase">{legalName}</div>
-            {tradeName && <div className="text-xs text-slate-600">{tradeName}</div>}
-            <div className="text-xs text-slate-600 mt-0.5">Production Job Ticket (No Pricing)</div>
-          </div>
+          {showLogo ? (
+            <div className="flex items-start gap-3">
+              <img
+                src={rawLogo}
+                alt={`${legalName} logo`}
+                onError={() => setLogoLoadFailed(true)}
+                className="max-h-[25mm] w-auto max-w-[55mm] object-contain shrink-0"
+              />
+              <div>
+                <div className="text-lg font-bold tracking-tight uppercase">{legalName}</div>
+                {tradeName && <div className="text-xs text-slate-600">{tradeName}</div>}
+                <div className="text-xs text-slate-600 mt-0.5">Production Job Ticket (No Pricing)</div>
+              </div>
+            </div>
+          ) : (
+            <div>
+              <div className="text-lg font-bold tracking-tight uppercase">{legalName}</div>
+              {tradeName && <div className="text-xs text-slate-600">{tradeName}</div>}
+              <div className="text-xs text-slate-600 mt-0.5">Production Job Ticket (No Pricing)</div>
+            </div>
+          )}
           <div className="text-right text-xs">
             <div className="text-base font-bold text-slate-900">{job.job_no}</div>
             <div>Job Date: {formatDDMMYYYY(job.job_date)}</div>
@@ -150,35 +176,51 @@ export function PrintableJobDocuments({
     );
   }
 
+  const businessDetailsBlock = (
+    <>
+      <div className="text-xl font-bold tracking-tight uppercase">{legalName}</div>
+      {tradeName && (
+        <div className="text-xs font-medium text-slate-600 mt-0.5">
+          Trade Name: {tradeName}
+        </div>
+      )}
+      <div className="text-xs text-slate-700 mt-1 whitespace-pre-line">
+        {businessAddress || '[Address — fill in Admin > Settings]'}
+      </div>
+      <div className="text-xs text-slate-700 mt-1 space-x-3">
+        <span>
+          <strong>GSTIN:</strong>{' '}
+          {businessGstin || '[GSTIN — fill in Admin > Settings]'}
+        </span>
+        <span>
+          <strong>State:</strong>{' '}
+          {ownStateCode ? getStateName(ownStateCode) : '[State Code Missing]'}
+        </span>
+      </div>
+      <div className="text-xs text-slate-600 mt-0.5 space-x-3">
+        <span>Phone: {businessPhone || '[Phone]'}</span>
+        <span>Email: {businessEmail || '[Email]'}</span>
+      </div>
+    </>
+  );
+
   return (
     <div className="print-only-container bg-white border border-slate-300 rounded-xl p-6 sm:p-8 max-w-[210mm] mx-auto text-slate-900 print:border-0 print:rounded-none print:p-0">
       {/* GST Tax Invoice Header */}
       <div className="border-b-2 border-slate-900 pb-3 flex flex-wrap justify-between items-start gap-3">
-        <div className="max-w-md">
-          <div className="text-xl font-bold tracking-tight uppercase">{legalName}</div>
-          {tradeName && (
-            <div className="text-xs font-medium text-slate-600 mt-0.5">
-              Trade Name: {tradeName}
-            </div>
-          )}
-          <div className="text-xs text-slate-700 mt-1 whitespace-pre-line">
-            {businessAddress || '[Address — fill in Admin > Settings]'}
+        {showLogo ? (
+          <div className="flex items-start gap-3 max-w-lg">
+            <img
+              src={rawLogo}
+              alt={`${legalName} logo`}
+              onError={() => setLogoLoadFailed(true)}
+              className="max-h-[25mm] w-auto max-w-[55mm] object-contain shrink-0"
+            />
+            <div className="max-w-md">{businessDetailsBlock}</div>
           </div>
-          <div className="text-xs text-slate-700 mt-1 space-x-3">
-            <span>
-              <strong>GSTIN:</strong>{' '}
-              {businessGstin || '[GSTIN — fill in Admin > Settings]'}
-            </span>
-            <span>
-              <strong>State:</strong>{' '}
-              {ownStateCode ? getStateName(ownStateCode) : '[State Code Missing]'}
-            </span>
-          </div>
-          <div className="text-xs text-slate-600 mt-0.5 space-x-3">
-            <span>Phone: {businessPhone || '[Phone]'}</span>
-            <span>Email: {businessEmail || '[Email]'}</span>
-          </div>
-        </div>
+        ) : (
+          <div className="max-w-md">{businessDetailsBlock}</div>
+        )}
 
         <div className="text-right text-xs">
           <div className="text-sm font-bold uppercase tracking-wide text-slate-900 border border-slate-800 px-2.5 py-1 inline-block mb-2">

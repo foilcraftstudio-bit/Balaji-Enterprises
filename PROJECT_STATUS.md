@@ -1,6 +1,6 @@
 # Project Status — Murugan Enterprise CRM
 
-Last updated: 2026-12-18
+Last updated: 2026-12-21
 
 ## Done
 - [x] SQLite database (`./data/crm.db`) with automatic audit triggers (`INSERT`, `UPDATE`, `SOFT DELETE`, `RESTORE`)
@@ -23,12 +23,13 @@ Last updated: 2026-12-18
 - [x] UI Upgrade Item 5: Admin-only read-only **Reports** page (`#reports`, `ReportsPage.tsx`, `src/utils/reports.ts`, `src/utils/reportExport.ts`) with Monthly P&L (FY Apr–Mar & single month, Quotes excluded), GST Summary (CGST/SGST/IGST & `"Summary for reference, not a GST return"`), Customer Receivables Ageing (clicks to Customer 360), Vendor Payables Ageing (clicks to `#vendors/<id>` in `VendorsPage.tsx`), Admin-only `.xlsx` exports, plain-language calculation notes, empty states, and Item 5 tests (using existing endpoints only; no server/schema/trigger changes)
 - [x] UI Upgrade Item 5b: Date filters (`This month`, `Last month`, `This financial year`, `All time`, custom From/To), Job Date / Delivery Date switch, Status & `Hide Quote jobs` filters, live Totals bars, and Admin-only filtered CSV/Excel exports on **Job Orders** (`JobsPage.tsx`, shared across Board & Table) and **Purchases** (`PurchasesPage.tsx`), backed by `src/utils/listFilters.ts`, `src/utils/listExport.ts`, and Item 5b tests (no server/schema/trigger changes)
 - [x] UI Upgrade Item 6: Frontend-only UI Polish (`ToastProvider.tsx` 3s success / persistent error, `Skeleton.tsx` loading skeletons, `EmptyState.tsx` with action button, `StatusBadge.tsx` + `statusStyles.ts` consistent colours with text labels, top-bar Dark Mode toggle remembered in `localStorage`, `PrintableJobDocuments.tsx` + `@media print` white/black invoice guarantee, `ConfirmDialog.tsx` on all deletes & restores, and Item 6 printed-invoice dark-mode test)
+- [x] UI Upgrade Item 7: Business Logo on GST Invoice & Job Ticket (`settings.logo_data_url` + idempotent `pre-item7` backup, Admin-only `PUT`/`DELETE /api/settings/logo` with PNG/JPG header-byte & 300 KB checks, redacted `'logo'` audit logging with `username` & SSE Live Activity Log, `AdminSettingsPage.tsx` upload/preview/remove UI, `PrintableJobDocuments.tsx` top-left 25 mm max logo with `onError` fallback & dark-mode print safety, and automated tests)
 
 ## In Progress
 - [ ] User's master Excel workbook import (waiting for `.xlsx` file to be placed in `./import/`)
 
 ## Pending
-- [ ] All planned UI Upgrade Items (1–6) complete; awaiting user verification of Item 6 before any further items
+- [ ] UI Upgrade Item 7 complete; awaiting user verification (after app restart) before Item 8
 - [ ] Initialize Git repository (`git init` + initial commit) once Git is installed on the PC
 
 ## Known Bugs / Notes

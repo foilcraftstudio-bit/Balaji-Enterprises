@@ -222,6 +222,25 @@ function buildAuditTriggersSql(spec: TrackedTableSpec): string {
         AND OLD.deleted_at IS NOT NULL AND NEW.deleted_at IS NULL;`
     : '';
 
+  const redactedLogoCheck =
+    t === 'settings'
+      ? `
+    INSERT INTO audit_log (timestamp, user_id, username, table_name, record_id, action, field_name, old_value, new_value, summary)
+    SELECT
+      COALESCE((SELECT ts FROM _audit_context WHERE id = 1), datetime('now', '+5 hours', '+30 minutes')),
+      (SELECT user_id FROM _audit_context WHERE id = 1),
+      COALESCE((SELECT username FROM _audit_context WHERE id = 1), 'system'),
+      'settings',
+      CAST(NEW.id AS TEXT),
+      'update',
+      'logo',
+      CASE WHEN COALESCE(OLD.logo_data_url, '') = '' THEN '(none)' ELSE '(previous logo)' END,
+      CASE WHEN COALESCE(NEW.logo_data_url, '') = '' THEN 'logo removed' ELSE 'logo updated' END,
+      CASE WHEN COALESCE(NEW.logo_data_url, '') = '' THEN 'logo removed' ELSE 'logo updated' END
+    WHERE COALESCE((SELECT suppress_triggers FROM _audit_context WHERE id = 1), 0) = 0
+      AND OLD.logo_data_url IS NOT NEW.logo_data_url;`
+      : '';
+
   return `
     DROP TRIGGER IF EXISTS trg_${t}_ai;
     CREATE TRIGGER trg_${t}_ai AFTER INSERT ON ${t}
@@ -247,6 +266,7 @@ function buildAuditTriggersSql(spec: TrackedTableSpec): string {
     BEGIN
       ${softDeleteTriggers}
       ${updateChecks}
+      ${redactedLogoCheck}
     END;
 
     DROP TRIGGER IF EXISTS trg_${t}_ad;
@@ -327,6 +347,7 @@ export function initSchema(db: DatabaseSync): void {
       default_hsn_sac TEXT NOT NULL DEFAULT '',
       bank_details TEXT NOT NULL DEFAULT '',
       invoice_terms TEXT NOT NULL DEFAULT '',
+      logo_data_url TEXT NOT NULL DEFAULT '',
       updated_at TEXT NOT NULL
     );
 
@@ -497,9 +518,32 @@ export function initSchema(db: DatabaseSync): void {
     'CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_invoice_no ON job_orders(invoice_no) WHERE invoice_no IS NOT NULL;'
   );
 
+  // Safe idempotent Item 7 migration: add settings.logo_data_url with pre-item7 backup
+  const settingsCols = db.prepare('PRAGMA table_info(settings)').all() as Array<{ name: string }>;
+  const hasLogoDataUrl = settingsCols.some((c) => c.name === 'logo_data_url');
+  if (!hasLogoDataUrl) {
+    const existingSettingsCount = (db.prepare('SELECT COUNT(*) as cnt FROM settings').get() as { cnt: number }).cnt;
+    const existingJobsCount = (db.prepare('SELECT COUNT(*) as cnt FROM job_orders').get() as { cnt: number }).cnt;
+    if (existingSettingsCount > 0 || existingJobsCount > 0) {
+      const backupsDir = getBackupsDir();
+      fs.mkdirSync(backupsDir, { recursive: true });
+      const hasPreItem7 = fs.readdirSync(backupsDir).some((f) => f.startsWith('crm-pre-item7'));
+      if (!hasPreItem7 && fs.existsSync(getDbPath())) {
+        const preBackupPath = path.join(backupsDir, `crm-pre-item7-${todayISO()}.db`);
+        try {
+          db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        } catch {
+          // ignore if read-only or busy
+        }
+        fs.copyFileSync(getDbPath(), preBackupPath);
+      }
+    }
+    db.exec("ALTER TABLE settings ADD COLUMN logo_data_url TEXT NOT NULL DEFAULT '';");
+  }
+
   db.prepare(
-    `INSERT OR IGNORE INTO settings (id, business_name, trade_name, gstin, state_code, address, phone, email, default_hsn_sac, bank_details, invoice_terms, updated_at)
-     VALUES (1, 'Balaji Enterprises', '', '', '27', '', '', '', '', '', '', ?)`
+    `INSERT OR IGNORE INTO settings (id, business_name, trade_name, gstin, state_code, address, phone, email, default_hsn_sac, bank_details, invoice_terms, logo_data_url, updated_at)
+     VALUES (1, 'Balaji Enterprises', '', '', '27', '', '', '', '', '', '', '', ?)`
   ).run(nowIST());
 
   for (const spec of TRACKED_TABLES) {

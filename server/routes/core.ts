@@ -1285,3 +1285,75 @@ coreRouter.put('/settings', requireAdmin, (req, res) => {
   const updated = db.prepare('SELECT * FROM settings WHERE id = 1').get();
   res.json(updated);
 });
+
+const MAX_LOGO_BYTES = 300 * 1024;
+
+function parseAndValidateLogoDataUrl(raw: unknown): { dataUrl?: string; error?: string } {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return { error: 'Please select a PNG or JPG image file.' };
+  }
+  const m = raw.trim().match(/^data:image\/(png|jpeg|jpg);base64,([A-Za-z0-9+/=\s]+)$/i);
+  if (!m) {
+    return { error: 'Logo must be a valid PNG or JPG image.' };
+  }
+  const declaredType = m[1].toLowerCase() === 'png' ? 'png' : 'jpeg';
+  const cleanB64 = m[2].replace(/\s+/g, '');
+  const buf = Buffer.from(cleanB64, 'base64');
+
+  if (buf.length === 0) {
+    return { error: 'Logo image is empty.' };
+  }
+  if (buf.length > MAX_LOGO_BYTES) {
+    return { error: 'Logo image must be 300 KB or smaller.' };
+  }
+
+  const isPng =
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a;
+  const isJpeg = buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+
+  if (declaredType === 'png' && !isPng) {
+    return { error: 'File content does not match a valid PNG image header.' };
+  }
+  if (declaredType === 'jpeg' && !isJpeg) {
+    return { error: 'File content does not match a valid JPG/JPEG image header.' };
+  }
+
+  return { dataUrl: `data:image/${declaredType};base64,${buf.toString('base64')}` };
+}
+
+coreRouter.put('/settings/logo', requireAdmin, (req, res) => {
+  const parsed = parseAndValidateLogoDataUrl(req.body?.logo_data_url);
+  if (parsed.error || !parsed.dataUrl) {
+    return res.status(400).json({ error: parsed.error || 'Invalid logo image.' });
+  }
+
+  const validatedLogo = parsed.dataUrl;
+  const db = getDb();
+  withAuditActor(db, actorOf(req), () => {
+    db.prepare('UPDATE settings SET logo_data_url = ?, updated_at = ? WHERE id = 1').run(
+      validatedLogo,
+      nowIST()
+    );
+  });
+
+  const updated = db.prepare('SELECT * FROM settings WHERE id = 1').get();
+  res.json(updated);
+});
+
+coreRouter.delete('/settings/logo', requireAdmin, (req, res) => {
+  const db = getDb();
+  withAuditActor(db, actorOf(req), () => {
+    db.prepare("UPDATE settings SET logo_data_url = '', updated_at = ? WHERE id = 1").run(nowIST());
+  });
+
+  const updated = db.prepare('SELECT * FROM settings WHERE id = 1').get();
+  res.json(updated);
+});
