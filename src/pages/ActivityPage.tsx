@@ -25,6 +25,7 @@ export function ActivityPage({
   const [tableName, setTableName] = useState('all');
   const [action, setAction] = useState('all');
   const [search, setSearch] = useState('');
+  console.log(fromDate, toDate, username, tableName, action, search);
 
   const load = () => {
     setLoading(true);
