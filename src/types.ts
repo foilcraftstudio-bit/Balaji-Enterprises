@@ -20,6 +20,11 @@ export interface BusinessSettings {
   bank_details: string;
   invoice_terms: string;
   logo_data_url?: string;
+  gst_bill_due_soon_days?: number;
+  gst_bill_overdue_days?: number;
+  non_gst_bill_due_soon_days?: number;
+  non_gst_bill_overdue_days?: number;
+  gst_credit_risk_days?: number;
   updated_at: string;
 }
 
@@ -169,6 +174,123 @@ export interface TrashItem {
   deleted_by: string | null;
 }
 
+export interface ExpenseCategory {
+  id: number;
+  name: string;
+  include_in_pnl: number;
+  is_hidden: number;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExpenseTemplate {
+  id: number;
+  name: string;
+  category_id: number;
+  category_name?: string;
+  category_is_hidden?: number;
+  default_amount: number;
+  due_day: number;
+  payment_mode: 'Cash' | 'UPI' | 'Bank' | 'Cheque';
+  paid_to: string;
+  notes: string;
+  is_paused: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface Expense {
+  id: number;
+  expense_date: string;
+  category_id: number;
+  category_name?: string;
+  category_include_in_pnl?: number;
+  category_is_hidden?: number;
+  template_id: number | null;
+  template_name?: string | null;
+  amount: number;
+  gst_amount: number;
+  total: number;
+  payment_mode: 'Cash' | 'UPI' | 'Bank' | 'Cheque';
+  paid_to: string;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StockType {
+  id: number;
+  name: string;
+  is_hidden: number;
+  is_foil: number;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StockUnit {
+  id: number;
+  name: string;
+  is_hidden: number;
+  sort_order: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StockItem {
+  id: number;
+  name: string;
+  type_id: number;
+  type_name?: string;
+  type_is_hidden?: number;
+  type_is_foil?: number;
+  unit_id: number;
+  unit_name?: string;
+  unit_is_hidden?: number;
+  reorder_level: number;
+  foil_colour: string;
+  foil_width_mm: number | null;
+  foil_roll_length_m: number | null;
+  location: string;
+  notes: string;
+  current_stock: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StockMovement {
+  id: number;
+  item_id: number;
+  item_name?: string;
+  item_type_id?: number;
+  type_name?: string;
+  type_is_hidden?: number;
+  unit_name?: string;
+  unit_is_hidden?: number;
+  movement_date: string;
+  movement_type: 'in' | 'out' | 'adjustment';
+  quantity: number;
+  quantity_delta: number;
+  counted_quantity: number | null;
+  source: string;
+  purchase_id: number | null;
+  purchase_bill_no?: string | null;
+  purchase_date?: string | null;
+  purchase_deleted_at?: string | null;
+  expense_id: number | null;
+  expense_paid_to?: string | null;
+  expense_date?: string | null;
+  expense_deleted_at?: string | null;
+  reason: string;
+  job_id: number | null;
+  job_no?: string | null;
+  job_deleted_at?: string | null;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export type PageKey =
   | 'dashboard'
   | 'customers'
@@ -177,6 +299,8 @@ export type PageKey =
   | 'vendors'
   | 'purchases'
   | 'vendor-payments'
+  | 'expenses'
+  | 'stock'
   | 'follow-ups'
   | 'reports'
   | 'activity'

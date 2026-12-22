@@ -13,12 +13,34 @@ import { listBackups, pruneOldBackups, runDailyBackup } from '../server/backup.t
 import { closeDb, getDb, initSchema } from '../server/db.ts';
 import { seedDatabase } from '../server/seed.ts';
 import { PrintableJobDocuments } from '../src/components/PrintableJobDocuments.tsx';
+import type {
+  Expense,
+  ExpenseCategory,
+  ExpenseTemplate,
+  Purchase,
+  StockItem,
+  StockMovement,
+  StockType,
+  StockUnit,
+  Vendor,
+} from '../src/types.ts';
 import { JOB_STATUS_STYLES } from '../src/utils/statusStyles.ts';
 import {
+  computeExpensesTotals,
+  filterExpenses,
+  getDueTemplatesForMonth,
+  getEffectiveDueDateForMonth,
+  summarizeCurrentMonthExpenses,
+} from '../src/utils/expenses.ts';
+import {
+  buildFilteredExpensesCsv,
+  buildFilteredExpensesWorkbook,
   buildFilteredJobsCsv,
   buildFilteredJobsWorkbook,
   buildFilteredPurchasesCsv,
   buildFilteredPurchasesWorkbook,
+  buildStockListCsv,
+  buildStockListWorkbook,
 } from '../src/utils/listExport.ts';
 import {
   computeJobsTotals,
@@ -30,15 +52,31 @@ import {
 import {
   buildCustomerAgeingWorkbook,
   buildGstSummaryWorkbook,
+  buildMonthlyExpensesByCategoryWorkbook,
   buildMonthlyPnLWorkbook,
+  buildStockSummaryWorkbook,
   buildVendorAgeingWorkbook,
 } from '../src/utils/reportExport.ts';
 import {
   computeCustomerReceivablesAgeing,
   computeGstSummary,
+  computeMonthlyExpensesByCategory,
   computeMonthlyPnL,
   computeVendorPayablesAgeing,
 } from '../src/utils/reports.ts';
+import {
+  computeItemMovementLedger,
+  computeStockSummaryReport,
+  describeMovementLink,
+  evaluateStockItemStatus,
+  filterStockItems,
+  summarizeStockAlerts,
+} from '../src/utils/stock.ts';
+import {
+  DEFAULT_VENDOR_ALERT_SETTINGS,
+  evaluatePurchaseAlert,
+  summarizeVendorAlerts,
+} from '../src/utils/vendorAlerts.ts';
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'murugan-crm-test-'));
 const testDbPath = path.join(tmpRoot, 'data', 'crm.db');
@@ -1660,6 +1698,1429 @@ describe('Murugan Enterprise CRM — Full 4-Phase Verification', () => {
       process.env.CRM_DB_PATH = prevDbEnv;
       process.env.CRM_BACKUPS_DIR = prevBackupsEnv;
       fs.rmSync(pre7Root, { recursive: true, force: true });
+    }
+  });
+
+  test('Item 8b: Vendor payment alert rules, settings isolation & validation, audit log, Ageing overdue column & Excel, pre-item8b migration', async () => {
+    const adminCookie = await loginAs('admin', 'admin123');
+    const staffCookie = await loginAs('staff', 'staff123');
+
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+      0xde,
+    ]);
+    const pngDataUrl = `data:image/png;base64,${pngBytes.toString('base64')}`;
+
+    // 1. Default values from GET /api/settings
+    const initSettingsRes = await fetch(`${baseUrl}/api/settings`, {
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(initSettingsRes.status, 200);
+    const initSettings = (await initSettingsRes.json()) as any;
+    assert.equal(initSettings.gst_bill_due_soon_days, 20);
+    assert.equal(initSettings.gst_bill_overdue_days, 30);
+    assert.equal(initSettings.non_gst_bill_due_soon_days, 150);
+    assert.equal(initSettings.non_gst_bill_overdue_days, 180);
+    assert.equal(initSettings.gst_credit_risk_days, 150);
+
+    // Staff cannot edit settings
+    const staffUpdateRes = await fetch(`${baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({ gst_bill_due_soon_days: 10 }),
+    });
+    assert.equal(staffUpdateRes.status, 403);
+
+    // 2. Condition 2 validation checks
+    const invalidPayloads = [
+      { gst_bill_due_soon_days: 0 },
+      { gst_bill_overdue_days: -5 },
+      { non_gst_bill_due_soon_days: 12.5 },
+      { gst_bill_due_soon_days: 30, gst_bill_overdue_days: 30 },
+      { gst_bill_due_soon_days: 35, gst_bill_overdue_days: 30 },
+      { non_gst_bill_due_soon_days: 180, non_gst_bill_overdue_days: 180 },
+      { non_gst_bill_due_soon_days: 190, non_gst_bill_overdue_days: 180 },
+      { gst_credit_risk_days: 180 },
+    ];
+    for (const payload of invalidPayloads) {
+      const badRes = await fetch(`${baseUrl}/api/settings`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify(payload),
+      });
+      assert.equal(badRes.status, 400);
+      const errBody = (await badRes.json()) as any;
+      assert.ok(typeof errBody.error === 'string' && errBody.error.length > 5);
+    }
+
+    // 3. Condition 1: Saving Business details, Logo, and Alert days independently preserves the other two groups
+    // Save business details group
+    const saveBizRes = await fetch(`${baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        business_name: 'Balaji Enterprises',
+        phone: '+91 98200 55667',
+        default_hsn_sac: '4911',
+      }),
+    });
+    assert.equal(saveBizRes.status, 200);
+
+    // Save logo group
+    const saveLogoRes = await fetch(`${baseUrl}/api/settings/logo`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ logo_data_url: pngDataUrl }),
+    });
+    assert.equal(saveLogoRes.status, 200);
+    const afterLogo = (await saveLogoRes.json()) as any;
+    assert.equal(afterLogo.phone, '+91 98200 55667');
+    assert.equal(afterLogo.gst_bill_due_soon_days, 20);
+
+    // Save alert days group ONLY
+    const saveAlertsRes = await fetch(`${baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        gst_bill_due_soon_days: 15,
+        gst_bill_overdue_days: 25,
+        non_gst_bill_due_soon_days: 120,
+        non_gst_bill_overdue_days: 160,
+        gst_credit_risk_days: 140,
+      }),
+    });
+    assert.equal(saveAlertsRes.status, 200);
+    const afterAlerts = (await saveAlertsRes.json()) as any;
+    assert.equal(afterAlerts.phone, '+91 98200 55667');
+    assert.equal(afterAlerts.default_hsn_sac, '4911');
+    assert.equal(afterAlerts.logo_data_url, pngDataUrl);
+    assert.equal(afterAlerts.gst_bill_due_soon_days, 15);
+    assert.equal(afterAlerts.gst_credit_risk_days, 140);
+
+    // Save business details group again -> alert days & logo must stay intact
+    const saveBiz2Res = await fetch(`${baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        business_name: 'Balaji Enterprises',
+        phone: '+91 98200 99887',
+      }),
+    });
+    assert.equal(saveBiz2Res.status, 200);
+    const afterBiz2 = (await saveBiz2Res.json()) as any;
+    assert.equal(afterBiz2.phone, '+91 98200 99887');
+    assert.equal(afterBiz2.logo_data_url, pngDataUrl);
+    assert.equal(afterBiz2.gst_bill_due_soon_days, 15);
+    assert.equal(afterBiz2.gst_bill_overdue_days, 25);
+    assert.equal(afterBiz2.non_gst_bill_due_soon_days, 120);
+    assert.equal(afterBiz2.non_gst_bill_overdue_days, 160);
+    assert.equal(afterBiz2.gst_credit_risk_days, 140);
+
+    // Delete logo -> business details & alert days stay intact
+    const delLogoRes = await fetch(`${baseUrl}/api/settings/logo`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(delLogoRes.status, 200);
+    const afterDelLogo = (await delLogoRes.json()) as any;
+    assert.equal(afterDelLogo.logo_data_url, '');
+    assert.equal(afterDelLogo.phone, '+91 98200 99887');
+    assert.equal(afterDelLogo.gst_bill_due_soon_days, 15);
+
+    // Audit log captured the alert day edits via existing settings trigger with admin username
+    const auditRes = await fetch(`${baseUrl}/api/audit-log?table_name=settings&limit=50`, {
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(auditRes.status, 200);
+    const auditJson = (await auditRes.json()) as { rows: any[] };
+    const dueSoonAudit = auditJson.rows.find(
+      (r) =>
+        r.field_name === 'gst_bill_due_soon_days' &&
+        r.old_value === '20' &&
+        r.new_value === '15' &&
+        r.username === 'admin'
+    );
+    assert.ok(dueSoonAudit);
+
+    // Restore default alert settings for clean state
+    await fetch(`${baseUrl}/api/settings`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify(DEFAULT_VENDOR_ALERT_SETTINGS),
+    });
+
+    // 4. Known dataset alert tests (asOfDate = '2026-12-22')
+    const asOfDate = '2026-12-22';
+    const shiftIso = (daysAgo: number) => {
+      const d = new Date(Date.UTC(2026, 11, 22 - daysAgo));
+      return d.toISOString().slice(0, 10);
+    };
+
+    const vendors = [
+      { id: 1, name: 'Shree Foil & Paper', contact: '', phone: '', gstin: '', category: 'Paper', opening_payable: 0, notes: '' },
+      { id: 2, name: 'Local Kraft Supplier', contact: '', phone: '', gstin: '', category: 'Paper', opening_payable: 0, notes: '' },
+    ];
+
+    const knownPurchases: any[] = [
+      // GST bill at 19 days -> no alert
+      {
+        id: 1, purchase_date: shiftIso(19), vendor_id: 1, vendor_name: 'Shree Foil & Paper',
+        item: 'GST 19d', category: 'Foil', quantity: 1, rate: 1000, amount: 1000,
+        gst_percent: 18, gst_amount: 180, total: 1180, bill_no: 'G-19',
+        payment_status: 'Unpaid', paid_against_bill: 0, notes: '',
+      },
+      // GST bill at 21 days -> Due soon (amber)
+      {
+        id: 2, purchase_date: shiftIso(21), vendor_id: 1, vendor_name: 'Shree Foil & Paper',
+        item: 'GST 21d', category: 'Foil', quantity: 1, rate: 2000, amount: 2000,
+        gst_percent: 18, gst_amount: 360, total: 2360, bill_no: 'G-21',
+        payment_status: 'Unpaid', paid_against_bill: 0, notes: '',
+      },
+      // GST bill at 31 days (part-paid: 3540 - 1000 = 2540 balance) -> Overdue (red)
+      {
+        id: 3, purchase_date: shiftIso(31), vendor_id: 1, vendor_name: 'Shree Foil & Paper',
+        item: 'GST 31d Part Paid', category: 'Foil', quantity: 1, rate: 3000, amount: 3000,
+        gst_percent: 18, gst_amount: 540, total: 3540, bill_no: 'G-31',
+        payment_status: 'Unpaid', paid_against_bill: 1000, notes: '',
+      },
+      // Non-GST bill at 149 days -> no alert
+      {
+        id: 4, purchase_date: shiftIso(149), vendor_id: 2, vendor_name: 'Local Kraft Supplier',
+        item: 'Non-GST 149d', category: 'Paper', quantity: 1, rate: 1000, amount: 1000,
+        gst_percent: 0, gst_amount: 0, total: 1000, bill_no: 'NG-149',
+        payment_status: 'Unpaid', paid_against_bill: 0, notes: '',
+      },
+      // Non-GST bill at 151 days -> Due soon (amber)
+      {
+        id: 5, purchase_date: shiftIso(151), vendor_id: 2, vendor_name: 'Local Kraft Supplier',
+        item: 'Non-GST 151d', category: 'Paper', quantity: 1, rate: 1500, amount: 1500,
+        gst_percent: 0, gst_amount: 0, total: 1500, bill_no: 'NG-151',
+        payment_status: 'Unpaid', paid_against_bill: 0, notes: '',
+      },
+      // Non-GST bill at 181 days -> Overdue (red)
+      {
+        id: 6, purchase_date: shiftIso(181), vendor_id: 2, vendor_name: 'Local Kraft Supplier',
+        item: 'Non-GST 181d', category: 'Paper', quantity: 1, rate: 2000, amount: 2000,
+        gst_percent: 0, gst_amount: 0, total: 2000, bill_no: 'NG-181',
+        payment_status: 'Unpaid', paid_against_bill: 0, notes: '',
+      },
+      // GST bill at 151 days -> Overdue (red) + GST credit at risk (180-day rule)
+      {
+        id: 7, purchase_date: shiftIso(151), vendor_id: 1, vendor_name: 'Shree Foil & Paper',
+        item: 'GST 151d Risk', category: 'Plates', quantity: 1, rate: 5000, amount: 5000,
+        gst_percent: 18, gst_amount: 900, total: 5900, bill_no: 'G-151',
+        payment_status: 'Unpaid', paid_against_bill: 0, notes: '',
+      },
+      // Fully paid bill at 200 days -> never shows an alert
+      {
+        id: 8, purchase_date: shiftIso(200), vendor_id: 1, vendor_name: 'Shree Foil & Paper',
+        item: 'GST 200d Paid', category: 'Foil', quantity: 1, rate: 5000, amount: 5000,
+        gst_percent: 18, gst_amount: 900, total: 5900, bill_no: 'G-PAID',
+        payment_status: 'Paid', paid_against_bill: 5900, notes: '',
+      },
+      // Soft-deleted bill at 200 days -> never shows an alert
+      {
+        id: 9, purchase_date: shiftIso(200), vendor_id: 2, vendor_name: 'Local Kraft Supplier',
+        item: 'Deleted 200d', category: 'Paper', quantity: 1, rate: 4000, amount: 4000,
+        gst_percent: 18, gst_amount: 720, total: 4720, bill_no: 'G-DEL',
+        payment_status: 'Unpaid', paid_against_bill: 0, notes: '',
+        deleted_at: '2026-12-20 10:00:00',
+      },
+    ];
+
+    assert.equal(evaluatePurchaseAlert(knownPurchases[0], DEFAULT_VENDOR_ALERT_SETTINGS, asOfDate).alertLevel, 'none');
+    assert.equal(evaluatePurchaseAlert(knownPurchases[0], DEFAULT_VENDOR_ALERT_SETTINGS, asOfDate).daysSinceBill, 19);
+
+    const g21 = evaluatePurchaseAlert(knownPurchases[1], DEFAULT_VENDOR_ALERT_SETTINGS, asOfDate);
+    assert.equal(g21.alertLevel, 'due_soon');
+    assert.equal(g21.gstCreditAtRisk, false);
+
+    const g31 = evaluatePurchaseAlert(knownPurchases[2], DEFAULT_VENDOR_ALERT_SETTINGS, asOfDate);
+    assert.equal(g31.alertLevel, 'overdue');
+    assert.equal(g31.unpaidBalance, 2540);
+    assert.equal(g31.gstCreditAtRisk, false);
+
+    assert.equal(evaluatePurchaseAlert(knownPurchases[3], DEFAULT_VENDOR_ALERT_SETTINGS, asOfDate).alertLevel, 'none');
+    assert.equal(evaluatePurchaseAlert(knownPurchases[4], DEFAULT_VENDOR_ALERT_SETTINGS, asOfDate).alertLevel, 'due_soon');
+    assert.equal(evaluatePurchaseAlert(knownPurchases[5], DEFAULT_VENDOR_ALERT_SETTINGS, asOfDate).alertLevel, 'overdue');
+    assert.equal(evaluatePurchaseAlert(knownPurchases[5], DEFAULT_VENDOR_ALERT_SETTINGS, asOfDate).gstCreditAtRisk, false);
+
+    const g151 = evaluatePurchaseAlert(knownPurchases[6], DEFAULT_VENDOR_ALERT_SETTINGS, asOfDate);
+    assert.equal(g151.alertLevel, 'overdue');
+    assert.equal(g151.gstCreditAtRisk, true);
+
+    const gPaid = evaluatePurchaseAlert(knownPurchases[7], DEFAULT_VENDOR_ALERT_SETTINGS, asOfDate);
+    assert.equal(gPaid.isPaidOrDeleted, true);
+    assert.equal(gPaid.alertLevel, 'none');
+    assert.equal(gPaid.gstCreditAtRisk, false);
+
+    const gDel = evaluatePurchaseAlert(knownPurchases[8], DEFAULT_VENDOR_ALERT_SETTINGS, asOfDate);
+    assert.equal(gDel.isPaidOrDeleted, true);
+    assert.equal(gDel.alertLevel, 'none');
+
+    // Dashboard summary counts & remaining balances
+    const summary = summarizeVendorAlerts({
+      purchases: knownPurchases,
+      vendors,
+      settings: DEFAULT_VENDOR_ALERT_SETTINGS,
+      asOfDate,
+    });
+    assert.equal(summary.dueSoonCount, 2); // G-21 (2360) + NG-151 (1500)
+    assert.equal(summary.dueSoonBalance, 3860);
+    assert.equal(summary.overdueCount, 3); // G-31 (2540) + NG-181 (2000) + G-151 (5900)
+    assert.equal(summary.overdueBalance, 10440);
+    assert.equal(summary.creditRiskCount, 1);
+
+    // Purchases page filter behavior
+    const dueSoonRows = filterPurchases(
+      knownPurchases,
+      { fromDate: '', toDate: '', paymentStatus: 'all', alertFilter: 'due_soon', asOfDate },
+      vendors
+    );
+    assert.deepEqual(dueSoonRows.map((r) => r.bill_no), ['G-21', 'NG-151']);
+
+    const overdueRows = filterPurchases(
+      knownPurchases,
+      { fromDate: '', toDate: '', paymentStatus: 'all', alertFilter: 'overdue', asOfDate },
+      vendors
+    );
+    assert.deepEqual(overdueRows.map((r) => r.bill_no), ['G-31', 'NG-181', 'G-151']);
+
+    // Vendor Payables Ageing report & Excel export include Overdue Bills column
+    const ageing = computeVendorPayablesAgeing({
+      purchases: knownPurchases,
+      vendors,
+      asOfDate,
+      settings: DEFAULT_VENDOR_ALERT_SETTINGS,
+    });
+    const v1 = ageing.rows.find((r) => r.vendorId === 1)!;
+    const v2 = ageing.rows.find((r) => r.vendorId === 2)!;
+    assert.equal(v1.unpaidBillCount, 4); // G-19, G-21, G-31, G-151 (G-PAID excluded)
+    assert.equal(v1.overdueBillCount, 2); // G-31, G-151
+    assert.equal(v2.unpaidBillCount, 3); // NG-149, NG-151, NG-181 (G-DEL excluded)
+    assert.equal(v2.overdueBillCount, 1); // NG-181
+
+    const xlsxBytes = await buildVendorAgeingWorkbook(ageing, 'Balaji Enterprises');
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(Buffer.from(xlsxBytes) as any);
+    const ws = wb.getWorksheet('Payables Ageing')!;
+    const headerRow = ws.getRow(5);
+    assert.equal(headerRow.getCell(3).value, 'Overdue Bills');
+    const totalRow = ws.getRow(8);
+    assert.equal(totalRow.getCell(1).value, 'Total');
+    assert.equal(totalRow.getCell(2).value, 7);
+    assert.equal(totalRow.getCell(3).value, 3);
+
+    // 5. Real API soft-deleted bill is excluded from /api/purchases
+    const vendRes = await fetch(`${baseUrl}/api/vendors`, { headers: { Cookie: adminCookie } });
+    const realVendors = (await vendRes.json()) as Vendor[];
+    const createPurRes = await fetch(`${baseUrl}/api/purchases`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        vendor_id: realVendors[0].id,
+        purchase_date: shiftIso(45),
+        item: 'Test Overdue Delete Bill',
+        quantity: 1,
+        rate: 500,
+        gst_percent: 18,
+        bill_no: 'DEL-OVERDUE-1',
+        payment_status: 'Unpaid',
+      }),
+    });
+    assert.equal(createPurRes.status, 201);
+    const { id: createdPurId } = (await createPurRes.json()) as { id: number };
+    const delPurRes = await fetch(`${baseUrl}/api/purchases/${createdPurId}`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(delPurRes.status, 200);
+    const listPurAfterDel = (await (
+      await fetch(`${baseUrl}/api/purchases`, { headers: { Cookie: adminCookie } })
+    ).json()) as Purchase[];
+    assert.equal(listPurAfterDel.some((p) => p.id === createdPurId), false);
+
+    // 6. Safe idempotent pre-item8b migration test
+    const pre8bRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'murugan-crm-pre8b-'));
+    const pre8bDataDir = path.join(pre8bRoot, 'data');
+    const pre8bBackupsDir = path.join(pre8bRoot, 'backups');
+    const pre8bDbPath = path.join(pre8bDataDir, 'crm.db');
+    fs.mkdirSync(pre8bDataDir, { recursive: true });
+    fs.mkdirSync(pre8bBackupsDir, { recursive: true });
+
+    const prevDbEnv = process.env.CRM_DB_PATH;
+    const prevBackupsEnv = process.env.CRM_BACKUPS_DIR;
+    try {
+      const legacyDb = new DatabaseSync(pre8bDbPath);
+      legacyDb.exec(`
+        CREATE TABLE settings (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          business_name TEXT NOT NULL DEFAULT 'Balaji Enterprises',
+          trade_name TEXT NOT NULL DEFAULT '',
+          gstin TEXT NOT NULL DEFAULT '',
+          state_code TEXT NOT NULL DEFAULT '27',
+          address TEXT NOT NULL DEFAULT '',
+          phone TEXT NOT NULL DEFAULT '',
+          email TEXT NOT NULL DEFAULT '',
+          default_hsn_sac TEXT NOT NULL DEFAULT '',
+          bank_details TEXT NOT NULL DEFAULT '',
+          invoice_terms TEXT NOT NULL DEFAULT '',
+          logo_data_url TEXT NOT NULL DEFAULT '',
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO settings (id, business_name, trade_name, state_code, logo_data_url, updated_at)
+        VALUES (1, 'Balaji Enterprises', 'Legacy Trade', '27', 'data:image/png;base64,AA==', '2026-12-21');
+      `);
+      legacyDb.close();
+
+      closeDb();
+      process.env.CRM_DB_PATH = pre8bDbPath;
+      process.env.CRM_BACKUPS_DIR = pre8bBackupsDir;
+
+      const migrated = getDb();
+      initSchema(migrated); // run twice to confirm idempotency
+
+      const pre8bBackups = fs.readdirSync(pre8bBackupsDir).filter((f) => f.startsWith('crm-pre-item8b'));
+      assert.equal(pre8bBackups.length, 1);
+
+      const row = migrated
+        .prepare(
+          'SELECT business_name, trade_name, logo_data_url, gst_bill_due_soon_days, gst_bill_overdue_days, non_gst_bill_due_soon_days, non_gst_bill_overdue_days, gst_credit_risk_days FROM settings WHERE id = 1'
+        )
+        .get() as any;
+      assert.equal(row.business_name, 'Balaji Enterprises');
+      assert.equal(row.trade_name, 'Legacy Trade');
+      assert.equal(row.logo_data_url, 'data:image/png;base64,AA==');
+      assert.equal(row.gst_bill_due_soon_days, 20);
+      assert.equal(row.gst_bill_overdue_days, 30);
+      assert.equal(row.non_gst_bill_due_soon_days, 150);
+      assert.equal(row.non_gst_bill_overdue_days, 180);
+      assert.equal(row.gst_credit_risk_days, 150);
+
+      for (let i = 1; i <= 32; i++) {
+        fs.writeFileSync(path.join(pre8bBackupsDir, `crm-2026-03-${String(i).padStart(2, '0')}.db`), 'dummy');
+      }
+      pruneOldBackups(30);
+      assert.equal(fs.readdirSync(pre8bBackupsDir).some((f) => f.startsWith('crm-pre-item8b')), true);
+    } finally {
+      closeDb();
+      process.env.CRM_DB_PATH = prevDbEnv;
+      process.env.CRM_BACKUPS_DIR = prevBackupsEnv;
+      fs.rmSync(pre8bRoot, { recursive: true, force: true });
+    }
+  });
+
+  test('Item 8: Daily expenses, recurring templates, categories, hidden/renamed behavior, P&L & category reports, validation, and pre-item8 migration', async () => {
+    const adminCookie = await loginAs('admin', 'admin123');
+    const staffCookie = await loginAs('staff', 'staff123');
+
+    const settingsBefore = (await (
+      await fetch(`${baseUrl}/api/settings`, { headers: { Cookie: adminCookie } })
+    ).json()) as any;
+
+    // 1. Verify 14 default expense categories exist and are included in P&L by default
+    const catsRes = await fetch(`${baseUrl}/api/expense-categories`, {
+      headers: { Cookie: staffCookie },
+    });
+    assert.equal(catsRes.status, 200);
+    const defaultCats = (await catsRes.json()) as ExpenseCategory[];
+    assert.equal(defaultCats.length, 14);
+    assert.equal(defaultCats[0].name, 'Rent');
+    assert.ok(defaultCats.some((c) => c.name === 'Foil Rolls'));
+    assert.ok(defaultCats.some((c) => c.name === 'Salary and Wages'));
+    assert.ok(defaultCats.every((c) => c.include_in_pnl === 1 && c.is_hidden === 0));
+
+    // Staff cannot add/edit categories or templates
+    const staffCatCreate = await fetch(`${baseUrl}/api/expense-categories`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({ name: 'Staff Cat' }),
+    });
+    assert.equal(staffCatCreate.status, 403);
+
+    const rentCat = defaultCats.find((c) => c.name === 'Rent')!;
+    const paperCat = defaultCats.find((c) => c.name === 'Paper and Materials')!;
+    const otherCat = defaultCats.find((c) => c.name === 'Other')!;
+    const teaCat = defaultCats.find((c) => c.name === 'Tea and Food')!;
+
+    // Categories are never hard-deleted (no DELETE endpoint)
+    const noDelCat = await fetch(`${baseUrl}/api/expense-categories/${otherCat.id}`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie },
+    });
+    assert.ok(noDelCat.status === 404 || noDelCat.status === 405);
+
+    // 2. Condition 3 validation checks (amount > 0, gst >= 0, payment_mode valid)
+    const badExpensePayloads = [
+      { expense_date: '2026-12-10', category_id: teaCat.id, amount: 0, payment_mode: 'Cash' },
+      { expense_date: '2026-12-10', category_id: teaCat.id, amount: -100, payment_mode: 'Cash' },
+      { expense_date: '2026-12-10', category_id: teaCat.id, amount: 100, gst_amount: -5, payment_mode: 'Cash' },
+      { expense_date: '2026-12-10', category_id: teaCat.id, amount: 100, payment_mode: 'Crypto' },
+    ];
+    for (const payload of badExpensePayloads) {
+      const badRes = await fetch(`${baseUrl}/api/expenses`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+        body: JSON.stringify(payload),
+      });
+      assert.equal(badRes.status, 400);
+    }
+
+    // 3. Condition 3 due_day 29/30/31 clamping in shorter months & "Due this month"
+    assert.equal(getEffectiveDueDateForMonth(31, '2026-02'), '2026-02-28');
+    assert.equal(getEffectiveDueDateForMonth(30, '2026-02'), '2026-02-28');
+    assert.equal(getEffectiveDueDateForMonth(29, '2026-02'), '2026-02-28');
+    assert.equal(getEffectiveDueDateForMonth(29, '2024-02'), '2024-02-29'); // leap year
+    assert.equal(getEffectiveDueDateForMonth(31, '2026-04'), '2026-04-30');
+
+    // 4. Recurring template CRUD + due-this-month clearing on record & pause + soft delete/restore
+    const tplCreate = await fetch(`${baseUrl}/api/expense-templates`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        name: 'Monthly Workshop Rent',
+        category_id: rentCat.id,
+        default_amount: 15000,
+        due_day: 31,
+        payment_mode: 'Bank',
+        paid_to: 'Gala Landlord',
+        notes: 'Rent',
+      }),
+    });
+    assert.equal(tplCreate.status, 201);
+    const { id: rentTplId } = (await tplCreate.json()) as { id: number };
+
+    // Paused template should not show in Due this month
+    const tplPausedCreate = await fetch(`${baseUrl}/api/expense-templates`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        name: 'Paused Template',
+        category_id: otherCat.id,
+        default_amount: 500,
+        due_day: 10,
+        payment_mode: 'Cash',
+        is_paused: 1,
+      }),
+    });
+    assert.equal(tplPausedCreate.status, 201);
+
+    const activeTemplates = (await (
+      await fetch(`${baseUrl}/api/expense-templates`, { headers: { Cookie: adminCookie } })
+    ).json()) as ExpenseTemplate[];
+
+    // Check Due this month in Feb 2026 before recording any expense
+    const dueBeforeFeb = getDueTemplatesForMonth({
+      templates: activeTemplates,
+      expenses: [],
+      asOfDate: '2026-02-28',
+    });
+    assert.equal(dueBeforeFeb.length, 1);
+    assert.equal(dueBeforeFeb[0].template.id, rentTplId);
+    assert.equal(dueBeforeFeb[0].effectiveDueDate, '2026-02-28');
+    assert.equal(dueBeforeFeb[0].isDueToday, true);
+
+    // Staff records an expense via template in Dec 2026
+    const staffExpRes = await fetch(`${baseUrl}/api/expenses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({
+        expense_date: '2026-12-05',
+        category_id: rentCat.id,
+        template_id: rentTplId,
+        amount: 15000,
+        gst_amount: 0,
+        payment_mode: 'Bank',
+        paid_to: 'Gala Landlord',
+        notes: 'Dec rent',
+      }),
+    });
+    assert.equal(staffExpRes.status, 201);
+    const { id: rentExpId } = (await staffExpRes.json()) as { id: number };
+
+    // Staff can edit an expense, but cannot delete one
+    const staffEditExp = await fetch(`${baseUrl}/api/expenses/${rentExpId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({ notes: 'Dec rent verified' }),
+    });
+    assert.equal(staffEditExp.status, 200);
+
+    const staffDelExp = await fetch(`${baseUrl}/api/expenses/${rentExpId}`, {
+      method: 'DELETE',
+      headers: { Cookie: staffCookie },
+    });
+    assert.equal(staffDelExp.status, 403);
+
+    // Audit log recorded staff's create & edit
+    const expAuditRes = await fetch(`${baseUrl}/api/audit-log?table_name=expenses&limit=20`, {
+      headers: { Cookie: adminCookie },
+    });
+    const expAuditJson = (await expAuditRes.json()) as { rows: any[] };
+    assert.ok(
+      expAuditJson.rows.some(
+        (r) => r.record_id === String(rentExpId) && r.action === 'create' && r.username === 'staff'
+      )
+    );
+    assert.ok(
+      expAuditJson.rows.some(
+        (r) =>
+          r.record_id === String(rentExpId) &&
+          r.action === 'update' &&
+          r.field_name === 'notes' &&
+          r.username === 'staff'
+      )
+    );
+
+    // Once saved in Dec 2026, template moves out of "Due this month"
+    const liveExpensesAfterRent = (await (
+      await fetch(`${baseUrl}/api/expenses`, { headers: { Cookie: adminCookie } })
+    ).json()) as Expense[];
+    const dueDecAfterSave = getDueTemplatesForMonth({
+      templates: activeTemplates,
+      expenses: liveExpensesAfterRent,
+      asOfDate: '2026-12-22',
+    });
+    assert.equal(dueDecAfterSave.some((d) => d.template.id === rentTplId), false);
+
+    // Manual entry in the same category and month also clears the template from Due this month
+    const internetCat = defaultCats.find((c) => c.name === 'Telephone and Internet')!;
+    const internetTplRes = await fetch(`${baseUrl}/api/expense-templates`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        name: 'Office Internet',
+        category_id: internetCat.id,
+        default_amount: 999,
+        due_day: 29,
+        payment_mode: 'UPI',
+      }),
+    });
+    const { id: internetTplId } = (await internetTplRes.json()) as { id: number };
+    const manualNetExpRes = await fetch(`${baseUrl}/api/expenses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        expense_date: '2026-12-10',
+        category_id: internetCat.id,
+        template_id: null,
+        amount: 999,
+        payment_mode: 'UPI',
+        paid_to: 'Airtel',
+      }),
+    });
+    assert.equal(manualNetExpRes.status, 201);
+    const updatedTemplatesList = (await (
+      await fetch(`${baseUrl}/api/expense-templates`, { headers: { Cookie: adminCookie } })
+    ).json()) as ExpenseTemplate[];
+    const updatedExpensesList = (await (
+      await fetch(`${baseUrl}/api/expenses`, { headers: { Cookie: adminCookie } })
+    ).json()) as Expense[];
+    const dueDecAfterManual = getDueTemplatesForMonth({
+      templates: updatedTemplatesList,
+      expenses: updatedExpensesList,
+      asOfDate: '2026-12-22',
+    });
+    assert.equal(dueDecAfterManual.some((d) => d.template.id === internetTplId), false);
+
+    // 5. Condition 2: Hiding & renaming a category preserves old expenses/reports/filters & updates display name
+    const oldCatExpRes = await fetch(`${baseUrl}/api/expenses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        expense_date: '2026-12-11',
+        category_id: otherCat.id,
+        amount: 300,
+        gst_amount: 54,
+        payment_mode: 'Cash',
+        paid_to: 'Stationery Shop',
+      }),
+    });
+    assert.equal(oldCatExpRes.status, 201);
+    const { id: oldCatExpId } = (await oldCatExpRes.json()) as { id: number };
+
+    // Admin renames and hides `otherCat`
+    const hideRenameRes = await fetch(`${baseUrl}/api/expense-categories/${otherCat.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ name: 'Miscellaneous Shop Cash', is_hidden: 1 }),
+    });
+    assert.equal(hideRenameRes.status, 200);
+
+    const expensesAfterHide = (await (
+      await fetch(`${baseUrl}/api/expenses`, { headers: { Cookie: adminCookie } })
+    ).json()) as Expense[];
+    const foundOld = expensesAfterHide.find((e) => e.id === oldCatExpId);
+    assert.ok(foundOld);
+    assert.equal(foundOld!.category_name, 'Miscellaneous Shop Cash');
+    assert.equal(foundOld!.category_is_hidden, 1);
+    assert.equal(foundOld!.total, 354);
+
+    const filteredHidden = filterExpenses(expensesAfterHide, {
+      fromDate: '',
+      toDate: '',
+      categoryId: String(otherCat.id),
+      paymentMode: 'all',
+    });
+    assert.equal(filteredHidden.length, 1);
+    assert.equal(filteredHidden[0].id, oldCatExpId);
+
+    // 6. Admin switches OFF `include_in_pnl` on Paper and Materials + creates a soft-deleted expense
+    await fetch(`${baseUrl}/api/expense-categories/${paperCat.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ include_in_pnl: 0 }),
+    });
+    await fetch(`${baseUrl}/api/expenses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        expense_date: '2026-12-12',
+        category_id: paperCat.id,
+        amount: 2500,
+        payment_mode: 'Cash',
+        paid_to: 'Spot Paper Cash',
+      }),
+    });
+    const toDeleteExpRes = await fetch(`${baseUrl}/api/expenses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        expense_date: '2026-12-13',
+        category_id: teaCat.id,
+        amount: 9999,
+        payment_mode: 'Cash',
+        paid_to: 'Mistake Entry',
+      }),
+    });
+    const { id: deletedExpId } = (await toDeleteExpRes.json()) as { id: number };
+    await fetch(`${baseUrl}/api/expenses/${deletedExpId}`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie },
+    });
+
+    // Known-dataset check for P&L, Monthly Expenses by Category, Dashboard summary, and Excel exports
+    const catsNow = (await (
+      await fetch(`${baseUrl}/api/expense-categories`, { headers: { Cookie: adminCookie } })
+    ).json()) as ExpenseCategory[];
+    const expsNow = (await (
+      await fetch(`${baseUrl}/api/expenses`, { headers: { Cookie: adminCookie } })
+    ).json()) as Expense[];
+    assert.equal(expsNow.some((e) => e.id === deletedExpId), false);
+
+    // Build deterministic small known set including excluded category & soft-deleted item
+    const knownCategories: ExpenseCategory[] = [
+      { id: 1, name: 'Rent', include_in_pnl: 1, is_hidden: 0, sort_order: 1, created_at: '', updated_at: '' },
+      { id: 2, name: 'Paper and Materials', include_in_pnl: 0, is_hidden: 0, sort_order: 2, created_at: '', updated_at: '' },
+      { id: 3, name: 'Miscellaneous Shop Cash', include_in_pnl: 1, is_hidden: 1, sort_order: 3, created_at: '', updated_at: '' },
+    ];
+    const knownExpenses: any[] = [
+      {
+        id: 1, expense_date: '2026-12-05', category_id: 1, category_name: 'Rent',
+        category_include_in_pnl: 1, category_is_hidden: 0, template_id: 10,
+        amount: 1000, gst_amount: 180, total: 1180, payment_mode: 'Bank',
+        paid_to: 'Landlord', notes: '', created_at: '', updated_at: '',
+      },
+      {
+        id: 2, expense_date: '2026-12-10', category_id: 2, category_name: 'Paper and Materials',
+        category_include_in_pnl: 0, category_is_hidden: 0, template_id: null,
+        amount: 500, gst_amount: 0, total: 500, payment_mode: 'Cash',
+        paid_to: 'Paper Spot', notes: '', created_at: '', updated_at: '',
+      },
+      {
+        id: 3, expense_date: '2026-12-11', category_id: 3, category_name: 'Old Name',
+        category_include_in_pnl: 1, category_is_hidden: 1, template_id: null,
+        amount: 300, gst_amount: 0, total: 300, payment_mode: 'UPI',
+        paid_to: 'Tea & Hidden', notes: '', created_at: '', updated_at: '',
+      },
+      {
+        id: 4, expense_date: '2026-12-12', category_id: 1, category_name: 'Rent',
+        category_include_in_pnl: 1, category_is_hidden: 0, template_id: null,
+        amount: 9999, gst_amount: 0, total: 9999, payment_mode: 'Cash',
+        paid_to: 'Deleted Expense', notes: '', deleted_at: '2026-12-13 10:00:00',
+        created_at: '', updated_at: '',
+      },
+    ];
+    const knownJobs: any[] = [
+      { id: 1, job_no: 'J-1', job_date: '2026-12-08', customer_id: 1, description: 'Foil Box', product_type: 'Box', size: '', material: '', quantity: 1, rate: 10000, amount: 10000, gst_percent: 18, gst_amount: 1800, total: 11800, delivery_date: '2026-12-09', status: 'Delivered', notes: '' },
+    ];
+    const knownPurchases: any[] = [
+      { id: 1, purchase_date: '2026-12-08', vendor_id: 1, item: 'Board', category: 'Paper', quantity: 1, rate: 4000, amount: 4000, gst_percent: 18, gst_amount: 720, total: 4720, bill_no: 'B1', payment_status: 'Paid', notes: '' },
+    ];
+
+    // P&L uses pre-GST amounts and excludes both deleted expense (9999) and P&L-excluded category (500)
+    const pnl = computeMonthlyPnL({
+      jobs: knownJobs,
+      purchases: knownPurchases,
+      expenses: knownExpenses,
+      expenseCategories: knownCategories,
+      mode: 'month',
+      periodKey: '2026-12',
+    });
+    assert.equal(pnl.totalSalesBeforeGst, 10000);
+    assert.equal(pnl.totalPurchasesBeforeGst, 4000);
+    assert.equal(pnl.totalGrossProfit, 6000);
+    assert.equal(pnl.totalOperatingExpenses, 1300); // 1000 (Rent) + 300 (Hidden cat), excludes 500 & 9999
+    assert.equal(pnl.totalNetProfit, 4700); // 6000 - 1300
+
+    // Monthly Expenses by Category still includes hidden & P&L-excluded categories (but never deleted)
+    const catReport = computeMonthlyExpensesByCategory({
+      expenses: knownExpenses,
+      categories: knownCategories,
+      month: '2026-12',
+    });
+    assert.equal(catReport.totalEntries, 3);
+    assert.equal(catReport.totalAmountBeforeGst, 1800); // 1000 + 500 + 300
+    assert.equal(catReport.totalGstAmount, 180);
+    assert.equal(catReport.totalPaid, 1980);
+    assert.equal(catReport.pnlIncludedTotal, 1300);
+    const hiddenRow = catReport.rows.find((r) => r.categoryId === 3)!;
+    assert.equal(hiddenRow.categoryName, 'Miscellaneous Shop Cash');
+    assert.equal(hiddenRow.isHidden, true);
+
+    // Filtered totals & Dashboard current month summary
+    const expTotals = computeExpensesTotals(knownExpenses, knownCategories);
+    assert.equal(expTotals.count, 3);
+    assert.equal(expTotals.grandTotal, 1980);
+
+    const dashSummary = summarizeCurrentMonthExpenses({
+      expenses: knownExpenses,
+      templates: [
+        { id: 10, name: 'Rent', category_id: 1, default_amount: 1000, due_day: 5, payment_mode: 'Bank', paid_to: '', notes: '', is_paused: 0, created_at: '', updated_at: '' },
+        { id: 11, name: 'Elec', category_id: 99, default_amount: 800, due_day: 25, payment_mode: 'UPI', paid_to: '', notes: '', is_paused: 0, created_at: '', updated_at: '' },
+      ],
+      asOfDate: '2026-12-22',
+    });
+    assert.equal(dashSummary.count, 3);
+    assert.equal(dashSummary.totalSpent, 1980);
+    assert.equal(dashSummary.dueTemplateCount, 1);
+
+    // Export workbooks & CSV verification
+    const expCsv = buildFilteredExpensesCsv(knownExpenses.slice(0, 3), knownCategories);
+    assert.ok(expCsv.includes('Miscellaneous Shop Cash'));
+    const expListWb = new ExcelJS.Workbook();
+    await expListWb.xlsx.load(Buffer.from(await buildFilteredExpensesWorkbook(knownExpenses.slice(0, 3), knownCategories)) as any);
+    assert.equal(expListWb.getWorksheet('Filtered Expenses')!.getRow(1).getCell(1).value, 'Date');
+
+    const catRepWb = new ExcelJS.Workbook();
+    await catRepWb.xlsx.load(Buffer.from(await buildMonthlyExpensesByCategoryWorkbook(catReport, 'Balaji Enterprises')) as any);
+    assert.equal(catRepWb.getWorksheet('Expenses by Category')!.getRow(5).getCell(1).value, 'Category');
+
+    const pnlWb = new ExcelJS.Workbook();
+    await pnlWb.xlsx.load(Buffer.from(await buildMonthlyPnLWorkbook(pnl, 'Balaji Enterprises')) as any);
+    assert.equal(pnlWb.getWorksheet('Monthly P&L')!.getRow(5).getCell(8).value, 'Operating Expenses');
+    assert.equal(pnlWb.getWorksheet('Monthly P&L')!.getRow(5).getCell(9).value, 'Net Profit');
+
+    // Settings (business details, logo, alert days) remain untouched by expenses/categories/templates
+    const settingsAfter = (await (
+      await fetch(`${baseUrl}/api/settings`, { headers: { Cookie: adminCookie } })
+    ).json()) as any;
+    assert.equal(settingsAfter.business_name, settingsBefore.business_name);
+    assert.equal(settingsAfter.logo_data_url, settingsBefore.logo_data_url);
+    assert.equal(settingsAfter.gst_bill_due_soon_days, settingsBefore.gst_bill_due_soon_days);
+    assert.equal(settingsAfter.gst_credit_risk_days, settingsBefore.gst_credit_risk_days);
+
+    // Trash restore works for soft-deleted expense
+    const restoreRes = await fetch(`${baseUrl}/api/trash/expenses/${deletedExpId}/restore`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(restoreRes.status, 200);
+    assert.equal(catsNow.length >= 14, true);
+
+    // 7. Safe idempotent pre-item8 migration test (even when crm-pre-item8b backup already exists)
+    const pre8Root = fs.mkdtempSync(path.join(os.tmpdir(), 'murugan-crm-pre8-'));
+    const pre8DataDir = path.join(pre8Root, 'data');
+    const pre8BackupsDir = path.join(pre8Root, 'backups');
+    const pre8DbPath = path.join(pre8DataDir, 'crm.db');
+    fs.mkdirSync(pre8DataDir, { recursive: true });
+    fs.mkdirSync(pre8BackupsDir, { recursive: true });
+
+    const prevDbEnv = process.env.CRM_DB_PATH;
+    const prevBackupsEnv = process.env.CRM_BACKUPS_DIR;
+    try {
+      // Simulate existing crm-pre-item8b backup already present
+      fs.writeFileSync(path.join(pre8BackupsDir, 'crm-pre-item8b-2026-12-22.db'), 'pre8b');
+      const legacyDb = new DatabaseSync(pre8DbPath);
+      legacyDb.exec(`
+        CREATE TABLE settings (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          business_name TEXT NOT NULL DEFAULT 'Balaji Enterprises',
+          trade_name TEXT NOT NULL DEFAULT '',
+          gstin TEXT NOT NULL DEFAULT '',
+          state_code TEXT NOT NULL DEFAULT '27',
+          address TEXT NOT NULL DEFAULT '',
+          phone TEXT NOT NULL DEFAULT '',
+          email TEXT NOT NULL DEFAULT '',
+          default_hsn_sac TEXT NOT NULL DEFAULT '',
+          bank_details TEXT NOT NULL DEFAULT '',
+          invoice_terms TEXT NOT NULL DEFAULT '',
+          logo_data_url TEXT NOT NULL DEFAULT '',
+          gst_bill_due_soon_days INTEGER NOT NULL DEFAULT 20,
+          gst_bill_overdue_days INTEGER NOT NULL DEFAULT 30,
+          non_gst_bill_due_soon_days INTEGER NOT NULL DEFAULT 150,
+          non_gst_bill_overdue_days INTEGER NOT NULL DEFAULT 180,
+          gst_credit_risk_days INTEGER NOT NULL DEFAULT 150,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO settings (id, business_name, trade_name, state_code, updated_at)
+        VALUES (1, 'Balaji Enterprises', 'Existing Biz', '27', '2026-12-22');
+      `);
+      legacyDb.close();
+
+      closeDb();
+      process.env.CRM_DB_PATH = pre8DbPath;
+      process.env.CRM_BACKUPS_DIR = pre8BackupsDir;
+
+      const migrated = getDb();
+      initSchema(migrated); // run twice to confirm idempotency
+
+      const pre8Backups = fs
+        .readdirSync(pre8BackupsDir)
+        .filter((f) => f.startsWith('crm-pre-item8') && !f.startsWith('crm-pre-item8b'));
+      assert.equal(pre8Backups.length, 1);
+
+      const catCount = (migrated.prepare('SELECT COUNT(*) as c FROM expense_categories').get() as any).c;
+      assert.equal(catCount, 14);
+      const bizRow = migrated.prepare('SELECT trade_name FROM settings WHERE id = 1').get() as any;
+      assert.equal(bizRow.trade_name, 'Existing Biz');
+
+      for (let i = 1; i <= 32; i++) {
+        fs.writeFileSync(path.join(pre8BackupsDir, `crm-2026-04-${String(i).padStart(2, '0')}.db`), 'dummy');
+      }
+      pruneOldBackups(30);
+      assert.equal(
+        fs
+          .readdirSync(pre8BackupsDir)
+          .some((f) => f.startsWith('crm-pre-item8') && !f.startsWith('crm-pre-item8b')),
+        true
+      );
+    } finally {
+      closeDb();
+      process.env.CRM_DB_PATH = prevDbEnv;
+      process.env.CRM_BACKUPS_DIR = prevBackupsEnv;
+      fs.rmSync(pre8Root, { recursive: true, force: true });
+    }
+  });
+
+  test('Item 9: Stock items, movements, negative stock block, purchase/expense deleted link note, reorder=0 alert, hidden/renamed types, report & pre-item9 migration', async () => {
+    const adminCookie = await loginAs('admin', 'admin123');
+    const staffCookie = await loginAs('staff', 'staff123');
+
+    const settingsBefore = (await (
+      await fetch(`${baseUrl}/api/settings`, { headers: { Cookie: adminCookie } })
+    ).json()) as any;
+    const purchasesCountBefore = (
+      (await (await fetch(`${baseUrl}/api/purchases`, { headers: { Cookie: adminCookie } })).json()) as any[]
+    ).length;
+    const expensesCountBefore = (
+      (await (await fetch(`${baseUrl}/api/expenses`, { headers: { Cookie: adminCookie } })).json()) as any[]
+    ).length;
+
+    // 1. Default 7 stock types and 10 stock units
+    const typesRes = await fetch(`${baseUrl}/api/stock-types`, { headers: { Cookie: staffCookie } });
+    assert.equal(typesRes.status, 200);
+    const defaultTypes = (await typesRes.json()) as StockType[];
+    assert.equal(defaultTypes.length, 7);
+    const foilType = defaultTypes.find((t) => t.name === 'Foil')!;
+    const paperType = defaultTypes.find((t) => t.name === 'Paper and Board')!;
+    assert.equal(foilType.is_foil, 1);
+
+    const unitsRes = await fetch(`${baseUrl}/api/stock-units`, { headers: { Cookie: staffCookie } });
+    assert.equal(unitsRes.status, 200);
+    const defaultUnits = (await unitsRes.json()) as StockUnit[];
+    assert.equal(defaultUnits.length, 10);
+    assert.ok(defaultUnits.some((u) => u.name === 'Piece'));
+    assert.ok(defaultUnits.some((u) => u.name === 'Item'));
+    const rollUnit = defaultUnits.find((u) => u.name === 'Roll')!;
+    const sheetUnit = defaultUnits.find((u) => u.name === 'Sheet')!;
+
+    // Staff cannot manage types/units
+    const staffAddType = await fetch(`${baseUrl}/api/stock-types`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({ name: 'Staff Type' }),
+    });
+    assert.equal(staffAddType.status, 403);
+
+    // 2. Staff can add item, but cannot set non-zero reorder level (defaults to 0)
+    const staffItemBadReorder = await fetch(`${baseUrl}/api/stock-items`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({
+        name: 'Gold Foil Roll 640mm',
+        type_id: foilType.id,
+        unit_id: rollUnit.id,
+        opening_stock: 10,
+        reorder_level: 5,
+      }),
+    });
+    assert.equal(staffItemBadReorder.status, 403);
+
+    // Condition 3: Foil dimension validation
+    const badFoilWidth = await fetch(`${baseUrl}/api/stock-items`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        name: 'Bad Foil',
+        type_id: foilType.id,
+        unit_id: rollUnit.id,
+        foil_width_mm: -10,
+      }),
+    });
+    assert.equal(badFoilWidth.status, 400);
+
+    const badFoilLen = await fetch(`${baseUrl}/api/stock-items`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        name: 'Bad Foil 2',
+        type_id: foilType.id,
+        unit_id: rollUnit.id,
+        foil_roll_length_m: 0,
+      }),
+    });
+    assert.equal(badFoilLen.status, 400);
+
+    // Staff creates Foil item cleanly (reorder_level defaults 0 -> Condition 1 "Set reorder level")
+    const staffItemCreate = await fetch(`${baseUrl}/api/stock-items`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({
+        name: '  Gold Foil Roll 640mm  ',
+        type_id: foilType.id,
+        unit_id: rollUnit.id,
+        opening_stock: 10,
+        foil_colour: 'Bright Gold',
+        foil_width_mm: 640,
+        foil_roll_length_m: 120,
+        location: 'Rack A1',
+      }),
+    });
+    assert.equal(staffItemCreate.status, 201);
+    const { id: foilItemId } = (await staffItemCreate.json()) as { id: number };
+
+    // Condition 3: Trimmed case-insensitive uniqueness check among active items
+    const dupItemRes = await fetch(`${baseUrl}/api/stock-items`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        name: 'gold foil roll 640mm',
+        type_id: foilType.id,
+        unit_id: rollUnit.id,
+      }),
+    });
+    assert.equal(dupItemRes.status, 409);
+
+    // Staff cannot change reorder_level on edit
+    const staffReorderEdit = await fetch(`${baseUrl}/api/stock-items/${foilItemId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({ reorder_level: 3 }),
+    });
+    assert.equal(staffReorderEdit.status, 403);
+
+    // 3. Create a real Purchase & Expense for stock-in links, then test movements + Condition 2
+    const vendList = (await (
+      await fetch(`${baseUrl}/api/vendors`, { headers: { Cookie: adminCookie } })
+    ).json()) as Vendor[];
+    const expCatList = (await (
+      await fetch(`${baseUrl}/api/expense-categories`, { headers: { Cookie: adminCookie } })
+    ).json()) as ExpenseCategory[];
+    const jobList = (await (
+      await fetch(`${baseUrl}/api/jobs`, { headers: { Cookie: adminCookie } })
+    ).json()) as any[];
+
+    const purCreate = await fetch(`${baseUrl}/api/purchases`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        vendor_id: vendList[0].id,
+        purchase_date: '2026-12-18',
+        item: 'Gold Foil Rolls Batch',
+        quantity: 5,
+        rate: 1200,
+        gst_percent: 18,
+        bill_no: 'STK-PUR-01',
+        payment_status: 'Unpaid',
+      }),
+    });
+    assert.equal(purCreate.status, 201);
+    const { id: linkedPurId } = (await purCreate.json()) as { id: number };
+
+    const expCreate = await fetch(`${baseUrl}/api/expenses`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        expense_date: '2026-12-19',
+        category_id: expCatList.find((c) => c.name === 'Foil Rolls')!.id,
+        amount: 2400,
+        payment_mode: 'Cash',
+        paid_to: 'Spot Foil Trader',
+      }),
+    });
+    assert.equal(expCreate.status, 201);
+    const { id: linkedExpId } = (await expCreate.json()) as { id: number };
+
+    // Stock in (+5) linked to Purchase
+    const inPurRes = await fetch(`${baseUrl}/api/stock-movements`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({
+        item_id: foilItemId,
+        movement_date: '2026-12-18',
+        movement_type: 'in',
+        quantity: 5,
+        source: 'Linked to a Purchase',
+        purchase_id: linkedPurId,
+      }),
+    });
+    assert.equal(inPurRes.status, 201);
+
+    // Stock in (+3) linked to Expense
+    const inExpRes = await fetch(`${baseUrl}/api/stock-movements`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({
+        item_id: foilItemId,
+        movement_date: '2026-12-19',
+        movement_type: 'in',
+        quantity: 3,
+        source: 'Linked to an Expense',
+        expense_id: linkedExpId,
+      }),
+    });
+    assert.equal(inExpRes.status, 201);
+
+    // Quantity validation (<= 0 rejected)
+    const zeroQtyRes = await fetch(`${baseUrl}/api/stock-movements`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({
+        item_id: foilItemId,
+        movement_date: '2026-12-20',
+        movement_type: 'in',
+        quantity: 0,
+        source: 'Opening stock',
+      }),
+    });
+    assert.equal(zeroQtyRes.status, 400);
+
+    // Stock out (-6) Used on a job (now stock = 10 + 5 + 3 - 6 = 12)
+    const outRes = await fetch(`${baseUrl}/api/stock-movements`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({
+        item_id: foilItemId,
+        movement_date: '2026-12-20',
+        movement_type: 'out',
+        quantity: 6,
+        reason: 'Used on a job',
+        job_id: jobList[0]?.id || null,
+      }),
+    });
+    assert.equal(outRes.status, 201);
+
+    // Blocked negative stock out (-15 when 12 available)
+    const negOutRes = await fetch(`${baseUrl}/api/stock-movements`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({
+        item_id: foilItemId,
+        movement_date: '2026-12-20',
+        movement_type: 'out',
+        quantity: 15,
+        reason: 'Other',
+      }),
+    });
+    assert.equal(negOutRes.status, 400);
+
+    // Condition 3: Physical count adjustment equal to current stock (12) rejected with clear "no change" message
+    const noChangeAdjRes = await fetch(`${baseUrl}/api/stock-movements`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({
+        item_id: foilItemId,
+        movement_date: '2026-12-21',
+        movement_type: 'adjustment',
+        counted_quantity: 12,
+        reason: 'Rack check',
+      }),
+    });
+    assert.equal(noChangeAdjRes.status, 400);
+    const noChangeErr = (await noChangeAdjRes.json()) as any;
+    assert.match(noChangeErr.error, /no change/i);
+
+    // Valid physical count adjustment: counted 15 (+3 adjustment)
+    const adjRes = await fetch(`${baseUrl}/api/stock-movements`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: staffCookie },
+      body: JSON.stringify({
+        item_id: foilItemId,
+        movement_date: '2026-12-21',
+        movement_type: 'adjustment',
+        counted_quantity: 15,
+        reason: 'Found extra 3 rolls',
+      }),
+    });
+    assert.equal(adjRes.status, 201);
+
+    // Soft-deleted movement must NOT be counted
+    const extraInRes = await fetch(`${baseUrl}/api/stock-movements`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        item_id: foilItemId,
+        movement_date: '2026-12-21',
+        movement_type: 'in',
+        quantity: 99,
+        source: 'Opening stock',
+      }),
+    });
+    const { id: deletedMovId } = (await extraInRes.json()) as { id: number };
+    await fetch(`${baseUrl}/api/stock-movements/${deletedMovId}`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie },
+    });
+
+    // Condition 2: Soft-delete linked Purchase & linked Expense -> movements stay & keep counting
+    await fetch(`${baseUrl}/api/purchases/${linkedPurId}`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie },
+    });
+    await fetch(`${baseUrl}/api/expenses/${linkedExpId}`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie },
+    });
+
+    const itemsAfterMovs = (await (
+      await fetch(`${baseUrl}/api/stock-items`, { headers: { Cookie: adminCookie } })
+    ).json()) as StockItem[];
+    const foilRow = itemsAfterMovs.find((i) => i.id === foilItemId)!;
+    assert.equal(foilRow.current_stock, 15); // 10 + 5 + 3 - 6 + 3 = 15 (deleted 99 excluded; deleted bill links still counted!)
+    assert.equal(foilRow.reorder_level, 0);
+
+    const foilMovs = (await (
+      await fetch(`${baseUrl}/api/stock-movements?itemId=${foilItemId}`, {
+        headers: { Cookie: adminCookie },
+      })
+    ).json()) as StockMovement[];
+    assert.equal(foilMovs.some((m) => m.id === deletedMovId), false);
+    const purMov = foilMovs.find((m) => m.purchase_id === linkedPurId)!;
+    const expMov = foilMovs.find((m) => m.expense_id === linkedExpId)!;
+    assert.ok(purMov && expMov);
+    assert.equal(describeMovementLink(purMov).label, 'Linked bill deleted');
+    assert.equal(describeMovementLink(purMov).isDeletedLink, true);
+    assert.equal(describeMovementLink(expMov).label, 'Linked bill deleted');
+    assert.equal(describeMovementLink(expMov).isDeletedLink, true);
+
+    // Condition 1: Item with reorder_level = 0 gets "Set reorder level" badge & Dashboard count
+    const evalFoilZero = evaluateStockItemStatus(foilRow);
+    assert.equal(evalFoilZero.status, 'ok');
+    assert.equal(evalFoilZero.needsReorderLevel, true);
+
+    // Low stock threshold check: create Paper item with reorder_level = 10 & stock = 10 (at threshold -> low_stock)
+    const paperItemRes = await fetch(`${baseUrl}/api/stock-items`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        name: '350 GSM Art Card',
+        type_id: paperType.id,
+        unit_id: sheetUnit.id,
+        opening_stock: 10,
+        reorder_level: 10,
+      }),
+    });
+    assert.equal(paperItemRes.status, 201);
+    const { id: paperItemId } = (await paperItemRes.json()) as { id: number };
+
+    // Out of stock item (0 stock, reorder 5)
+    const zeroStockRes = await fetch(`${baseUrl}/api/stock-items`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({
+        name: 'Silver Ink Tin',
+        type_id: paperType.id,
+        unit_id: sheetUnit.id,
+        opening_stock: 0,
+        reorder_level: 5,
+      }),
+    });
+    assert.equal(zeroStockRes.status, 201);
+
+    // Hidden type & renamed item still show in old history and reports
+    await fetch(`${baseUrl}/api/stock-types/${foilType.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ is_hidden: 1 }),
+    });
+    await fetch(`${baseUrl}/api/stock-items/${foilItemId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+      body: JSON.stringify({ name: 'Gold Foil Roll 640mm (Renamed)' }),
+    });
+
+    const latestItems = (await (
+      await fetch(`${baseUrl}/api/stock-items`, { headers: { Cookie: adminCookie } })
+    ).json()) as StockItem[];
+    const latestTypes = (await (
+      await fetch(`${baseUrl}/api/stock-types`, { headers: { Cookie: adminCookie } })
+    ).json()) as StockType[];
+    const latestUnits = (await (
+      await fetch(`${baseUrl}/api/stock-units`, { headers: { Cookie: adminCookie } })
+    ).json()) as StockUnit[];
+    const latestMovs = (await (
+      await fetch(`${baseUrl}/api/stock-movements`, { headers: { Cookie: adminCookie } })
+    ).json()) as StockMovement[];
+
+    const renamedFoilMovs = latestMovs.filter((m) => m.item_id === foilItemId);
+    assert.ok(renamedFoilMovs.every((m) => m.item_name === 'Gold Foil Roll 640mm (Renamed)'));
+    assert.ok(renamedFoilMovs.every((m) => m.type_is_hidden === 1));
+
+    const alerts = summarizeStockAlerts(latestItems);
+    assert.equal(alerts.lowStockCount, 1); // Paper item at 10 <= 10
+    assert.equal(alerts.outOfStockCount, 1); // Silver Ink Tin at 0
+    assert.equal(alerts.lowOrOutCount, 2);
+    assert.equal(alerts.noReorderLevelCount, 1); // Foil item has reorder_level 0
+
+    const noReorderFiltered = filterStockItems(latestItems, {
+      typeId: 'all',
+      statusFilter: 'no_reorder',
+      search: '',
+    });
+    assert.deepEqual(noReorderFiltered.map((i) => i.id), [foilItemId]);
+
+    // Ledger running balance check for foil item
+    const ledger = computeItemMovementLedger(latestMovs, foilItemId);
+    assert.equal(ledger.length, 5);
+    assert.equal(ledger[ledger.length - 1].runningBalance, 15);
+
+    // Stock Summary Report date range (opening before 2026-12-20, in/out/adj 2026-12-20..2026-12-22)
+    const summaryRep = computeStockSummaryReport({
+      items: latestItems,
+      movements: latestMovs,
+      types: latestTypes,
+      units: latestUnits,
+      fromDate: '2026-12-20',
+      toDate: '2026-12-22',
+    });
+    const foilRepRow = summaryRep.rows.find((r) => r.itemId === foilItemId)!;
+    assert.equal(foilRepRow.typeIsHidden, true);
+    assert.equal(foilRepRow.totalOut, 6);
+    assert.equal(foilRepRow.adjustments, 3);
+    assert.equal(foilRepRow.closingStock, 15);
+
+    // Exports check
+    const listCsv = buildStockListCsv(latestItems, latestTypes, latestUnits);
+    assert.ok(listCsv.includes('Set reorder level'));
+    const listWb = new ExcelJS.Workbook();
+    await listWb.xlsx.load(Buffer.from(await buildStockListWorkbook(latestItems, latestTypes, latestUnits)) as any);
+    assert.equal(listWb.getWorksheet('Stock List')!.getRow(1).getCell(1).value, 'Item Name');
+
+    const repWb = new ExcelJS.Workbook();
+    await repWb.xlsx.load(Buffer.from(await buildStockSummaryWorkbook(summaryRep, 'Balaji Enterprises')) as any);
+    assert.equal(repWb.getWorksheet('Stock Summary')!.getRow(5).getCell(8).value, 'Closing Stock');
+
+    // Audit log recorded stock_items & stock_movements with actor username
+    const stAuditRes = await fetch(`${baseUrl}/api/audit-log?table_name=stock_movements&limit=20`, {
+      headers: { Cookie: adminCookie },
+    });
+    const stAuditJson = (await stAuditRes.json()) as { rows: any[] };
+    assert.ok(stAuditJson.rows.some((r) => r.username === 'staff' && r.action === 'create'));
+
+    // Restore deleted paper item test
+    await fetch(`${baseUrl}/api/stock-items/${paperItemId}`, {
+      method: 'DELETE',
+      headers: { Cookie: adminCookie },
+    });
+    const restoreItemRes = await fetch(`${baseUrl}/api/trash/stock_items/${paperItemId}/restore`, {
+      method: 'POST',
+      headers: { Cookie: adminCookie },
+    });
+    assert.equal(restoreItemRes.status, 200);
+
+    // Settings, Purchases, and Expenses stay untouched (aside from our temporary deleted Purchase/Expense above)
+    const settingsAfter = (await (
+      await fetch(`${baseUrl}/api/settings`, { headers: { Cookie: adminCookie } })
+    ).json()) as any;
+    assert.equal(settingsAfter.business_name, settingsBefore.business_name);
+    assert.equal(settingsAfter.logo_data_url, settingsBefore.logo_data_url);
+    assert.equal(settingsAfter.gst_bill_due_soon_days, settingsBefore.gst_bill_due_soon_days);
+    assert.equal(
+      ((await (await fetch(`${baseUrl}/api/purchases`, { headers: { Cookie: adminCookie } })).json()) as any[]).length,
+      purchasesCountBefore
+    );
+    assert.equal(
+      ((await (await fetch(`${baseUrl}/api/expenses`, { headers: { Cookie: adminCookie } })).json()) as any[]).length,
+      expensesCountBefore
+    );
+
+    // 7. Safe idempotent pre-item9 migration test
+    const pre9Root = fs.mkdtempSync(path.join(os.tmpdir(), 'murugan-crm-pre9-'));
+    const pre9DataDir = path.join(pre9Root, 'data');
+    const pre9BackupsDir = path.join(pre9Root, 'backups');
+    const pre9DbPath = path.join(pre9DataDir, 'crm.db');
+    fs.mkdirSync(pre9DataDir, { recursive: true });
+    fs.mkdirSync(pre9BackupsDir, { recursive: true });
+
+    const prevDbEnv = process.env.CRM_DB_PATH;
+    const prevBackupsEnv = process.env.CRM_BACKUPS_DIR;
+    try {
+      const legacyDb = new DatabaseSync(pre9DbPath);
+      legacyDb.exec(`
+        CREATE TABLE settings (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          business_name TEXT NOT NULL DEFAULT 'Balaji Enterprises',
+          trade_name TEXT NOT NULL DEFAULT '',
+          gstin TEXT NOT NULL DEFAULT '',
+          state_code TEXT NOT NULL DEFAULT '27',
+          address TEXT NOT NULL DEFAULT '',
+          phone TEXT NOT NULL DEFAULT '',
+          email TEXT NOT NULL DEFAULT '',
+          default_hsn_sac TEXT NOT NULL DEFAULT '',
+          bank_details TEXT NOT NULL DEFAULT '',
+          invoice_terms TEXT NOT NULL DEFAULT '',
+          logo_data_url TEXT NOT NULL DEFAULT '',
+          gst_bill_due_soon_days INTEGER NOT NULL DEFAULT 20,
+          gst_bill_overdue_days INTEGER NOT NULL DEFAULT 30,
+          non_gst_bill_due_soon_days INTEGER NOT NULL DEFAULT 150,
+          non_gst_bill_overdue_days INTEGER NOT NULL DEFAULT 180,
+          gst_credit_risk_days INTEGER NOT NULL DEFAULT 150,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO settings (id, business_name, trade_name, state_code, updated_at)
+        VALUES (1, 'Balaji Enterprises', 'Pre-9 Trade', '27', '2026-12-22');
+      `);
+      legacyDb.close();
+
+      closeDb();
+      process.env.CRM_DB_PATH = pre9DbPath;
+      process.env.CRM_BACKUPS_DIR = pre9BackupsDir;
+
+      const migrated = getDb();
+      initSchema(migrated); // run twice to confirm idempotency
+
+      const pre9Backups = fs.readdirSync(pre9BackupsDir).filter((f) => f.startsWith('crm-pre-item9'));
+      assert.equal(pre9Backups.length, 1);
+
+      const tCount = (migrated.prepare('SELECT COUNT(*) as c FROM stock_types').get() as any).c;
+      const uCount = (migrated.prepare('SELECT COUNT(*) as c FROM stock_units').get() as any).c;
+      assert.equal(tCount, 7);
+      assert.equal(uCount, 10);
+
+      for (let i = 1; i <= 32; i++) {
+        fs.writeFileSync(path.join(pre9BackupsDir, `crm-2026-05-${String(i).padStart(2, '0')}.db`), 'dummy');
+      }
+      pruneOldBackups(30);
+      assert.equal(fs.readdirSync(pre9BackupsDir).some((f) => f.startsWith('crm-pre-item9')), true);
+    } finally {
+      closeDb();
+      process.env.CRM_DB_PATH = prevDbEnv;
+      process.env.CRM_BACKUPS_DIR = prevBackupsEnv;
+      fs.rmSync(pre9Root, { recursive: true, force: true });
     }
   });
 });

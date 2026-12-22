@@ -1211,9 +1211,35 @@ coreRouter.post('/trash/:table/:id/restore', requireAdmin, (req, res) => {
   }
   const numId = Number(id);
   const db = getDb();
-  const existing = db.prepare(`SELECT id FROM ${table} WHERE id = ? AND deleted_at IS NOT NULL`).get(numId);
+  const existing = db.prepare(`SELECT * FROM ${table} WHERE id = ? AND deleted_at IS NOT NULL`).get(numId) as any;
   if (!existing) {
     return res.status(404).json({ error: 'Deleted record not found.' });
+  }
+
+  if (table === 'stock_items') {
+    const dup = db
+      .prepare('SELECT id FROM stock_items WHERE LOWER(name) = LOWER(?) AND deleted_at IS NULL AND id != ?')
+      .get(existing.name, numId);
+    if (dup) {
+      return res.status(409).json({ error: `Cannot restore: active stock item "${existing.name}" already exists.` });
+    }
+  }
+
+  if (table === 'stock_movements') {
+    const item = db
+      .prepare('SELECT id FROM stock_items WHERE id = ? AND deleted_at IS NULL')
+      .get(existing.item_id);
+    if (!item) {
+      return res.status(400).json({ error: 'Cannot restore movement because its stock item is deleted. Restore the stock item first.' });
+    }
+    const currentSum = (
+      db
+        .prepare('SELECT COALESCE(SUM(quantity_delta), 0) as s FROM stock_movements WHERE item_id = ? AND deleted_at IS NULL')
+        .get(existing.item_id) as { s: number }
+    ).s;
+    if (Math.round((currentSum + Number(existing.quantity_delta) + Number.EPSILON) * 1000) / 1000 < 0) {
+      return res.status(400).json({ error: 'Cannot restore this movement because current stock would become negative.' });
+    }
   }
 
   withAuditActor(db, actorOf(req), () => {
@@ -1234,6 +1260,17 @@ coreRouter.get('/settings', (_req, res) => {
   const row = db.prepare('SELECT * FROM settings WHERE id = 1').get();
   res.json(row);
 });
+
+function parseWholePositiveDays(raw: unknown, label: string): { value?: number; error?: string } {
+  if (raw === null || raw === undefined || (typeof raw === 'string' && !raw.trim())) {
+    return { error: `${label} must be a whole number of at least 1.` };
+  }
+  const num = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  if (!Number.isFinite(num) || !Number.isInteger(num) || num < 1) {
+    return { error: `${label} must be a whole number of at least 1.` };
+  }
+  return { value: num };
+}
 
 coreRouter.put('/settings', requireAdmin, (req, res) => {
   const db = getDb();
@@ -1260,12 +1297,82 @@ coreRouter.put('/settings', requireAdmin, (req, res) => {
   const defaultHsnSac =
     b.default_hsn_sac !== undefined ? String(b.default_hsn_sac || '').trim().slice(0, 16) : existing.default_hsn_sac;
 
+  const gstDueSoonParsed = parseWholePositiveDays(
+    b.gst_bill_due_soon_days !== undefined ? b.gst_bill_due_soon_days : existing.gst_bill_due_soon_days ?? 20,
+    'GST bill due-soon days'
+  );
+  if (gstDueSoonParsed.error || gstDueSoonParsed.value === undefined) {
+    return res.status(400).json({ error: gstDueSoonParsed.error });
+  }
+
+  const gstOverdueParsed = parseWholePositiveDays(
+    b.gst_bill_overdue_days !== undefined ? b.gst_bill_overdue_days : existing.gst_bill_overdue_days ?? 30,
+    'GST bill overdue days'
+  );
+  if (gstOverdueParsed.error || gstOverdueParsed.value === undefined) {
+    return res.status(400).json({ error: gstOverdueParsed.error });
+  }
+
+  const nonGstDueSoonParsed = parseWholePositiveDays(
+    b.non_gst_bill_due_soon_days !== undefined
+      ? b.non_gst_bill_due_soon_days
+      : existing.non_gst_bill_due_soon_days ?? 150,
+    'Non-GST bill due-soon days'
+  );
+  if (nonGstDueSoonParsed.error || nonGstDueSoonParsed.value === undefined) {
+    return res.status(400).json({ error: nonGstDueSoonParsed.error });
+  }
+
+  const nonGstOverdueParsed = parseWholePositiveDays(
+    b.non_gst_bill_overdue_days !== undefined
+      ? b.non_gst_bill_overdue_days
+      : existing.non_gst_bill_overdue_days ?? 180,
+    'Non-GST bill overdue days'
+  );
+  if (nonGstOverdueParsed.error || nonGstOverdueParsed.value === undefined) {
+    return res.status(400).json({ error: nonGstOverdueParsed.error });
+  }
+
+  const gstCreditRiskParsed = parseWholePositiveDays(
+    b.gst_credit_risk_days !== undefined ? b.gst_credit_risk_days : existing.gst_credit_risk_days ?? 150,
+    'GST credit at risk days'
+  );
+  if (gstCreditRiskParsed.error || gstCreditRiskParsed.value === undefined) {
+    return res.status(400).json({ error: gstCreditRiskParsed.error });
+  }
+
+  const gstDueSoon = gstDueSoonParsed.value;
+  const gstOverdue = gstOverdueParsed.value;
+  const nonGstDueSoon = nonGstDueSoonParsed.value;
+  const nonGstOverdue = nonGstOverdueParsed.value;
+  const gstCreditRisk = gstCreditRiskParsed.value;
+
+  if (gstDueSoon >= gstOverdue) {
+    return res.status(400).json({
+      error: 'GST bill due-soon days must be smaller than GST bill overdue days.',
+    });
+  }
+  if (nonGstDueSoon >= nonGstOverdue) {
+    return res.status(400).json({
+      error: 'Non-GST bill due-soon days must be smaller than non-GST bill overdue days.',
+    });
+  }
+  if (gstCreditRisk > 179) {
+    return res.status(400).json({
+      error: 'GST credit at risk days must be no more than 179 days.',
+    });
+  }
+
   withAuditActor(db, actorOf(req), () => {
     db.prepare(
       `UPDATE settings SET
         business_name = ?, trade_name = ?, gstin = ?, state_code = ?,
         address = ?, phone = ?, email = ?, default_hsn_sac = ?,
-        bank_details = ?, invoice_terms = ?, updated_at = ?
+        bank_details = ?, invoice_terms = ?,
+        gst_bill_due_soon_days = ?, gst_bill_overdue_days = ?,
+        non_gst_bill_due_soon_days = ?, non_gst_bill_overdue_days = ?,
+        gst_credit_risk_days = ?,
+        updated_at = ?
        WHERE id = 1`
     ).run(
       businessName,
@@ -1278,6 +1385,11 @@ coreRouter.put('/settings', requireAdmin, (req, res) => {
       defaultHsnSac,
       b.bank_details !== undefined ? String(b.bank_details || '').trim() : existing.bank_details,
       b.invoice_terms !== undefined ? String(b.invoice_terms || '').trim() : existing.invoice_terms,
+      gstDueSoon,
+      gstOverdue,
+      nonGstDueSoon,
+      nonGstOverdue,
+      gstCreditRisk,
       nowIST()
     );
   });
@@ -1356,4 +1468,1166 @@ coreRouter.delete('/settings/logo', requireAdmin, (req, res) => {
 
   const updated = db.prepare('SELECT * FROM settings WHERE id = 1').get();
   res.json(updated);
+});
+
+// ============================================================
+// 10. EXPENSE CATEGORIES (Admin manage, never hard-deleted)
+// ============================================================
+coreRouter.get('/expense-categories', (_req, res) => {
+  const db = getDb();
+  const rows = db
+    .prepare('SELECT * FROM expense_categories ORDER BY sort_order ASC, id ASC')
+    .all();
+  res.json(rows);
+});
+
+coreRouter.post('/expense-categories', requireAdmin, (req, res) => {
+  const b = req.body || {};
+  const name = typeof b.name === 'string' ? b.name.trim() : '';
+  if (!name) return res.status(400).json({ error: 'Category name is required.' });
+
+  const db = getDb();
+  const dup = db
+    .prepare('SELECT id FROM expense_categories WHERE LOWER(name) = LOWER(?)')
+    .get(name);
+  if (dup) {
+    return res.status(409).json({ error: `Category "${name}" already exists.` });
+  }
+
+  const includeInPnl = b.include_in_pnl === false || b.include_in_pnl === 0 ? 0 : 1;
+  const maxOrder = (
+    db.prepare('SELECT COALESCE(MAX(sort_order), 0) as m FROM expense_categories').get() as {
+      m: number;
+    }
+  ).m;
+  const now = nowIST();
+
+  const id = withAuditActor(db, actorOf(req), () => {
+    const info = db
+      .prepare(
+        `INSERT INTO expense_categories (name, include_in_pnl, is_hidden, sort_order, created_at, updated_at)
+         VALUES (?, ?, 0, ?, ?, ?)`
+      )
+      .run(name, includeInPnl, maxOrder + 1, now, now);
+    return Number(info.lastInsertRowid);
+  });
+
+  res.status(201).json({ id });
+});
+
+coreRouter.put('/expense-categories/:id', requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM expense_categories WHERE id = ?').get(id) as any;
+  if (!existing) return res.status(404).json({ error: 'Expense category not found.' });
+
+  const b = req.body || {};
+  const name = b.name !== undefined ? String(b.name || '').trim() : existing.name;
+  if (!name) return res.status(400).json({ error: 'Category name is required.' });
+
+  const dup = db
+    .prepare('SELECT id FROM expense_categories WHERE LOWER(name) = LOWER(?) AND id != ?')
+    .get(name, id);
+  if (dup) {
+    return res.status(409).json({ error: `Category "${name}" already exists.` });
+  }
+
+  const includeInPnl =
+    b.include_in_pnl !== undefined
+      ? b.include_in_pnl === true || b.include_in_pnl === 1
+        ? 1
+        : 0
+      : existing.include_in_pnl;
+
+  const isHidden =
+    b.is_hidden !== undefined
+      ? b.is_hidden === true || b.is_hidden === 1
+        ? 1
+        : 0
+      : existing.is_hidden;
+
+  withAuditActor(db, actorOf(req), () => {
+    db.prepare(
+      'UPDATE expense_categories SET name = ?, include_in_pnl = ?, is_hidden = ?, updated_at = ? WHERE id = ?'
+    ).run(name, includeInPnl, isHidden, nowIST(), id);
+  });
+
+  res.json({ ok: true });
+});
+
+// ============================================================
+// 11. RECURRING EXPENSE TEMPLATES (Admin manage, soft delete)
+// ============================================================
+coreRouter.get('/expense-templates', (_req, res) => {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT et.*, ec.name as category_name, ec.is_hidden as category_is_hidden
+       FROM expense_templates et
+       JOIN expense_categories ec ON ec.id = et.category_id
+       WHERE et.deleted_at IS NULL
+       ORDER BY et.due_day ASC, et.id ASC`
+    )
+    .all();
+  res.json(rows);
+});
+
+coreRouter.post('/expense-templates', requireAdmin, (req, res) => {
+  const b = req.body || {};
+  const db = getDb();
+
+  const name = typeof b.name === 'string' ? b.name.trim() : '';
+  if (!name) return res.status(400).json({ error: 'Template name is required.' });
+
+  const categoryId = Number(b.category_id);
+  const cat = db.prepare('SELECT id FROM expense_categories WHERE id = ?').get(categoryId);
+  if (!cat) return res.status(400).json({ error: 'Please select a valid expense category.' });
+
+  const defaultAmount =
+    b.default_amount !== undefined && b.default_amount !== '' ? Number(b.default_amount) : 0;
+  if (!Number.isFinite(defaultAmount) || defaultAmount < 0) {
+    return res.status(400).json({ error: 'Default amount must be 0 or greater.' });
+  }
+
+  const dueDay = b.due_day !== undefined && b.due_day !== '' ? Number(b.due_day) : 1;
+  if (!Number.isInteger(dueDay) || dueDay < 1 || dueDay > 31) {
+    return res.status(400).json({ error: 'Due day must be a whole number between 1 and 31.' });
+  }
+
+  const modeRaw = b.payment_mode !== undefined ? b.payment_mode : 'Cash';
+  if (typeof modeRaw !== 'string' || !VALID_PAY_MODES.has(modeRaw)) {
+    return res.status(400).json({ error: 'Payment mode must be Cash, UPI, Bank, or Cheque.' });
+  }
+
+  const isPaused = b.is_paused === true || b.is_paused === 1 ? 1 : 0;
+  const now = nowIST();
+
+  const id = withAuditActor(db, actorOf(req), () => {
+    const info = db
+      .prepare(
+        `INSERT INTO expense_templates
+          (name, category_id, default_amount, due_day, payment_mode, paid_to, notes, is_paused, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        name,
+        categoryId,
+        round2(defaultAmount),
+        dueDay,
+        modeRaw,
+        String(b.paid_to || '').trim(),
+        String(b.notes || '').trim(),
+        isPaused,
+        now,
+        now
+      );
+    return Number(info.lastInsertRowid);
+  });
+
+  res.status(201).json({ id });
+});
+
+coreRouter.put('/expense-templates/:id', requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const db = getDb();
+  const existing = db
+    .prepare('SELECT * FROM expense_templates WHERE id = ? AND deleted_at IS NULL')
+    .get(id) as any;
+  if (!existing) return res.status(404).json({ error: 'Recurring expense template not found.' });
+
+  const b = req.body || {};
+  const name = b.name !== undefined ? String(b.name || '').trim() : existing.name;
+  if (!name) return res.status(400).json({ error: 'Template name is required.' });
+
+  const categoryId = b.category_id !== undefined ? Number(b.category_id) : existing.category_id;
+  const cat = db.prepare('SELECT id FROM expense_categories WHERE id = ?').get(categoryId);
+  if (!cat) return res.status(400).json({ error: 'Please select a valid expense category.' });
+
+  const defaultAmount =
+    b.default_amount !== undefined ? Number(b.default_amount) : existing.default_amount;
+  if (!Number.isFinite(defaultAmount) || defaultAmount < 0) {
+    return res.status(400).json({ error: 'Default amount must be 0 or greater.' });
+  }
+
+  const dueDay = b.due_day !== undefined ? Number(b.due_day) : existing.due_day;
+  if (!Number.isInteger(dueDay) || dueDay < 1 || dueDay > 31) {
+    return res.status(400).json({ error: 'Due day must be a whole number between 1 and 31.' });
+  }
+
+  const modeRaw = b.payment_mode !== undefined ? b.payment_mode : existing.payment_mode;
+  if (typeof modeRaw !== 'string' || !VALID_PAY_MODES.has(modeRaw)) {
+    return res.status(400).json({ error: 'Payment mode must be Cash, UPI, Bank, or Cheque.' });
+  }
+
+  const isPaused =
+    b.is_paused !== undefined
+      ? b.is_paused === true || b.is_paused === 1
+        ? 1
+        : 0
+      : existing.is_paused;
+
+  withAuditActor(db, actorOf(req), () => {
+    db.prepare(
+      `UPDATE expense_templates
+       SET name = ?, category_id = ?, default_amount = ?, due_day = ?, payment_mode = ?, paid_to = ?, notes = ?, is_paused = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(
+      name,
+      categoryId,
+      round2(defaultAmount),
+      dueDay,
+      modeRaw,
+      b.paid_to !== undefined ? String(b.paid_to || '').trim() : existing.paid_to,
+      b.notes !== undefined ? String(b.notes || '').trim() : existing.notes,
+      isPaused,
+      nowIST(),
+      id
+    );
+  });
+
+  res.json({ ok: true });
+});
+
+coreRouter.delete('/expense-templates/:id', requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const db = getDb();
+  const existing = db
+    .prepare('SELECT id FROM expense_templates WHERE id = ? AND deleted_at IS NULL')
+    .get(id);
+  if (!existing) return res.status(404).json({ error: 'Recurring expense template not found.' });
+
+  const now = nowIST();
+  withAuditActor(db, actorOf(req), () => {
+    db.prepare(
+      'UPDATE expense_templates SET deleted_at = ?, deleted_by = ?, updated_at = ? WHERE id = ?'
+    ).run(now, actorOf(req).username, now, id);
+  });
+
+  res.json({ ok: true });
+});
+
+// ============================================================
+// 12. DAILY EXPENSES (Staff add/edit; Admin delete/restore)
+// ============================================================
+coreRouter.get('/expenses', (_req, res) => {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT e.*,
+        ec.name as category_name,
+        ec.include_in_pnl as category_include_in_pnl,
+        ec.is_hidden as category_is_hidden,
+        et.name as template_name
+       FROM expenses e
+       JOIN expense_categories ec ON ec.id = e.category_id
+       LEFT JOIN expense_templates et ON et.id = e.template_id
+       WHERE e.deleted_at IS NULL
+       ORDER BY e.expense_date DESC, e.id DESC`
+    )
+    .all();
+  res.json(rows);
+});
+
+coreRouter.post('/expenses', (req, res) => {
+  const b = req.body || {};
+  const db = getDb();
+
+  const eDate = parseToIsoDate(b.expense_date || todayISO(), 'Expense Date');
+  if (eDate.error) return res.status(400).json({ error: eDate.error });
+
+  const categoryId = Number(b.category_id);
+  const cat = db.prepare('SELECT id FROM expense_categories WHERE id = ?').get(categoryId);
+  if (!cat) return res.status(400).json({ error: 'Please select a valid expense category.' });
+
+  const templateId = b.template_id ? Number(b.template_id) : null;
+  if (templateId !== null) {
+    const tpl = db
+      .prepare('SELECT id FROM expense_templates WHERE id = ? AND deleted_at IS NULL')
+      .get(templateId);
+    if (!tpl) return res.status(400).json({ error: 'Selected recurring template does not exist.' });
+  }
+
+  const amount = Number(b.amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return res.status(400).json({ error: 'Expense amount must be greater than 0.' });
+  }
+
+  const gstRaw = b.gst_amount === undefined || b.gst_amount === null || b.gst_amount === '' ? 0 : Number(b.gst_amount);
+  if (!Number.isFinite(gstRaw) || gstRaw < 0) {
+    return res.status(400).json({ error: 'GST amount cannot be negative.' });
+  }
+
+  const modeRaw = b.payment_mode !== undefined ? b.payment_mode : 'Cash';
+  if (typeof modeRaw !== 'string' || !VALID_PAY_MODES.has(modeRaw)) {
+    return res.status(400).json({ error: 'Payment mode must be Cash, UPI, Bank, or Cheque.' });
+  }
+
+  const cleanAmount = round2(amount);
+  const cleanGst = round2(gstRaw);
+  const total = round2(cleanAmount + cleanGst);
+  const now = nowIST();
+
+  const id = withAuditActor(db, actorOf(req), () => {
+    const info = db
+      .prepare(
+        `INSERT INTO expenses
+          (expense_date, category_id, template_id, amount, gst_amount, total, payment_mode, paid_to, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        eDate.value,
+        categoryId,
+        templateId,
+        cleanAmount,
+        cleanGst,
+        total,
+        modeRaw,
+        String(b.paid_to || '').trim(),
+        String(b.notes || '').trim(),
+        now,
+        now
+      );
+    return Number(info.lastInsertRowid);
+  });
+
+  res.status(201).json({ id });
+});
+
+coreRouter.put('/expenses/:id', (req, res) => {
+  const id = Number(req.params.id);
+  const db = getDb();
+  const existing = db
+    .prepare('SELECT * FROM expenses WHERE id = ? AND deleted_at IS NULL')
+    .get(id) as any;
+  if (!existing) return res.status(404).json({ error: 'Expense not found.' });
+
+  const b = req.body || {};
+  const eDate = parseToIsoDate(b.expense_date ?? existing.expense_date, 'Expense Date');
+  if (eDate.error) return res.status(400).json({ error: eDate.error });
+
+  const categoryId = b.category_id !== undefined ? Number(b.category_id) : existing.category_id;
+  const cat = db.prepare('SELECT id FROM expense_categories WHERE id = ?').get(categoryId);
+  if (!cat) return res.status(400).json({ error: 'Please select a valid expense category.' });
+
+  const amount = b.amount !== undefined ? Number(b.amount) : existing.amount;
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return res.status(400).json({ error: 'Expense amount must be greater than 0.' });
+  }
+
+  const gstRaw =
+    b.gst_amount === undefined
+      ? existing.gst_amount
+      : b.gst_amount === null || b.gst_amount === ''
+        ? 0
+        : Number(b.gst_amount);
+  if (!Number.isFinite(gstRaw) || gstRaw < 0) {
+    return res.status(400).json({ error: 'GST amount cannot be negative.' });
+  }
+
+  const modeRaw = b.payment_mode !== undefined ? b.payment_mode : existing.payment_mode;
+  if (typeof modeRaw !== 'string' || !VALID_PAY_MODES.has(modeRaw)) {
+    return res.status(400).json({ error: 'Payment mode must be Cash, UPI, Bank, or Cheque.' });
+  }
+
+  const cleanAmount = round2(amount);
+  const cleanGst = round2(gstRaw);
+  const total = round2(cleanAmount + cleanGst);
+
+  withAuditActor(db, actorOf(req), () => {
+    db.prepare(
+      `UPDATE expenses
+       SET expense_date = ?, category_id = ?, amount = ?, gst_amount = ?, total = ?, payment_mode = ?, paid_to = ?, notes = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(
+      eDate.value,
+      categoryId,
+      cleanAmount,
+      cleanGst,
+      total,
+      modeRaw,
+      b.paid_to !== undefined ? String(b.paid_to || '').trim() : existing.paid_to,
+      b.notes !== undefined ? String(b.notes || '').trim() : existing.notes,
+      nowIST(),
+      id
+    );
+  });
+
+  res.json({ ok: true });
+});
+
+coreRouter.delete('/expenses/:id', requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const db = getDb();
+  const existing = db.prepare('SELECT id FROM expenses WHERE id = ? AND deleted_at IS NULL').get(id);
+  if (!existing) return res.status(404).json({ error: 'Expense not found.' });
+
+  const now = nowIST();
+  withAuditActor(db, actorOf(req), () => {
+    db.prepare('UPDATE expenses SET deleted_at = ?, deleted_by = ?, updated_at = ? WHERE id = ?').run(
+      now,
+      actorOf(req).username,
+      now,
+      id
+    );
+  });
+
+  res.json({ ok: true });
+});
+
+// ============================================================
+// 13. STOCK TYPES & UNITS (Admin manage, never hard-deleted)
+// ============================================================
+const roundQty = (n: number) => Math.round((n + Number.EPSILON) * 1000) / 1000;
+const VALID_STOCK_IN_SOURCES = new Set(['Linked to a Purchase', 'Linked to an Expense', 'Opening stock']);
+const VALID_STOCK_OUT_REASONS = new Set(['Used on a job', 'Wastage or damage', 'Other']);
+
+coreRouter.get('/stock-types', (_req, res) => {
+  const db = getDb();
+  const rows = db.prepare('SELECT * FROM stock_types ORDER BY sort_order ASC, id ASC').all();
+  res.json(rows);
+});
+
+coreRouter.post('/stock-types', requireAdmin, (req, res) => {
+  const b = req.body || {};
+  const name = typeof b.name === 'string' ? b.name.trim() : '';
+  if (!name) return res.status(400).json({ error: 'Stock type name is required.' });
+
+  const db = getDb();
+  const dup = db.prepare('SELECT id FROM stock_types WHERE LOWER(name) = LOWER(?)').get(name);
+  if (dup) return res.status(409).json({ error: `Stock type "${name}" already exists.` });
+
+  const maxOrder = (
+    db.prepare('SELECT COALESCE(MAX(sort_order), 0) as m FROM stock_types').get() as { m: number }
+  ).m;
+  const isFoil = b.is_foil === true || b.is_foil === 1 ? 1 : 0;
+  const now = nowIST();
+
+  const id = withAuditActor(db, actorOf(req), () => {
+    const info = db
+      .prepare(
+        'INSERT INTO stock_types (name, is_hidden, is_foil, sort_order, created_at, updated_at) VALUES (?, 0, ?, ?, ?, ?)'
+      )
+      .run(name, isFoil, maxOrder + 1, now, now);
+    return Number(info.lastInsertRowid);
+  });
+
+  res.status(201).json({ id });
+});
+
+coreRouter.put('/stock-types/:id', requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM stock_types WHERE id = ?').get(id) as any;
+  if (!existing) return res.status(404).json({ error: 'Stock type not found.' });
+
+  const b = req.body || {};
+  const name = b.name !== undefined ? String(b.name || '').trim() : existing.name;
+  if (!name) return res.status(400).json({ error: 'Stock type name is required.' });
+
+  const dup = db
+    .prepare('SELECT id FROM stock_types WHERE LOWER(name) = LOWER(?) AND id != ?')
+    .get(name, id);
+  if (dup) return res.status(409).json({ error: `Stock type "${name}" already exists.` });
+
+  const isHidden =
+    b.is_hidden !== undefined
+      ? b.is_hidden === true || b.is_hidden === 1
+        ? 1
+        : 0
+      : existing.is_hidden;
+
+  withAuditActor(db, actorOf(req), () => {
+    db.prepare('UPDATE stock_types SET name = ?, is_hidden = ?, updated_at = ? WHERE id = ?').run(
+      name,
+      isHidden,
+      nowIST(),
+      id
+    );
+  });
+
+  res.json({ ok: true });
+});
+
+coreRouter.get('/stock-units', (_req, res) => {
+  const db = getDb();
+  const rows = db.prepare('SELECT * FROM stock_units ORDER BY sort_order ASC, id ASC').all();
+  res.json(rows);
+});
+
+coreRouter.post('/stock-units', requireAdmin, (req, res) => {
+  const b = req.body || {};
+  const name = typeof b.name === 'string' ? b.name.trim() : '';
+  if (!name) return res.status(400).json({ error: 'Stock unit name is required.' });
+
+  const db = getDb();
+  const dup = db.prepare('SELECT id FROM stock_units WHERE LOWER(name) = LOWER(?)').get(name);
+  if (dup) return res.status(409).json({ error: `Stock unit "${name}" already exists.` });
+
+  const maxOrder = (
+    db.prepare('SELECT COALESCE(MAX(sort_order), 0) as m FROM stock_units').get() as { m: number }
+  ).m;
+  const now = nowIST();
+
+  const id = withAuditActor(db, actorOf(req), () => {
+    const info = db
+      .prepare(
+        'INSERT INTO stock_units (name, is_hidden, sort_order, created_at, updated_at) VALUES (?, 0, ?, ?, ?)'
+      )
+      .run(name, maxOrder + 1, now, now);
+    return Number(info.lastInsertRowid);
+  });
+
+  res.status(201).json({ id });
+});
+
+coreRouter.put('/stock-units/:id', requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const db = getDb();
+  const existing = db.prepare('SELECT * FROM stock_units WHERE id = ?').get(id) as any;
+  if (!existing) return res.status(404).json({ error: 'Stock unit not found.' });
+
+  const b = req.body || {};
+  const name = b.name !== undefined ? String(b.name || '').trim() : existing.name;
+  if (!name) return res.status(400).json({ error: 'Stock unit name is required.' });
+
+  const dup = db
+    .prepare('SELECT id FROM stock_units WHERE LOWER(name) = LOWER(?) AND id != ?')
+    .get(name, id);
+  if (dup) return res.status(409).json({ error: `Stock unit "${name}" already exists.` });
+
+  const isHidden =
+    b.is_hidden !== undefined
+      ? b.is_hidden === true || b.is_hidden === 1
+        ? 1
+        : 0
+      : existing.is_hidden;
+
+  withAuditActor(db, actorOf(req), () => {
+    db.prepare('UPDATE stock_units SET name = ?, is_hidden = ?, updated_at = ? WHERE id = ?').run(
+      name,
+      isHidden,
+      nowIST(),
+      id
+    );
+  });
+
+  res.json({ ok: true });
+});
+
+// ============================================================
+// 14. STOCK ITEMS & MOVEMENTS
+// ============================================================
+coreRouter.get('/stock-items', (_req, res) => {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT si.*,
+        st.name as type_name,
+        st.is_hidden as type_is_hidden,
+        st.is_foil as type_is_foil,
+        su.name as unit_name,
+        su.is_hidden as unit_is_hidden,
+        COALESCE((SELECT SUM(sm.quantity_delta) FROM stock_movements sm WHERE sm.item_id = si.id AND sm.deleted_at IS NULL), 0) as current_stock
+       FROM stock_items si
+       JOIN stock_types st ON st.id = si.type_id
+       JOIN stock_units su ON su.id = si.unit_id
+       WHERE si.deleted_at IS NULL
+       ORDER BY si.name COLLATE NOCASE ASC, si.id ASC`
+    )
+    .all()
+    .map((r: any) => ({
+      ...r,
+      current_stock: roundQty(Number(r.current_stock) || 0),
+    }));
+  res.json(rows);
+});
+
+coreRouter.post('/stock-items', (req, res) => {
+  const b = req.body || {};
+  const db = getDb();
+
+  const name = typeof b.name === 'string' ? b.name.trim() : '';
+  if (!name) return res.status(400).json({ error: 'Stock item name is required.' });
+
+  const dup = db
+    .prepare('SELECT id FROM stock_items WHERE LOWER(name) = LOWER(?) AND deleted_at IS NULL')
+    .get(name);
+  if (dup) {
+    return res.status(409).json({ error: `An active stock item named "${name}" already exists.` });
+  }
+
+  const typeId = Number(b.type_id);
+  const stockType = db.prepare('SELECT * FROM stock_types WHERE id = ?').get(typeId) as any;
+  if (!stockType) return res.status(400).json({ error: 'Please select a valid stock type.' });
+
+  const unitId = Number(b.unit_id);
+  const stockUnit = db.prepare('SELECT * FROM stock_units WHERE id = ?').get(unitId) as any;
+  if (!stockUnit) return res.status(400).json({ error: 'Please select a valid stock unit.' });
+
+  let reorderLevel = 0;
+  if (b.reorder_level !== undefined && b.reorder_level !== null && b.reorder_level !== '') {
+    const reqReorder = Number(b.reorder_level);
+    if (!Number.isFinite(reqReorder) || reqReorder < 0) {
+      return res.status(400).json({ error: 'Reorder level must be 0 or greater.' });
+    }
+    if (req.user?.role !== 'Admin' && reqReorder !== 0) {
+      return res.status(403).json({ error: 'Only Admin can set reorder levels.' });
+    }
+    if (req.user?.role === 'Admin') {
+      reorderLevel = roundQty(reqReorder);
+    }
+  }
+
+  const openingRaw =
+    b.opening_stock === undefined || b.opening_stock === null || b.opening_stock === ''
+      ? 0
+      : Number(b.opening_stock);
+  if (!Number.isFinite(openingRaw) || openingRaw < 0) {
+    return res.status(400).json({ error: 'Opening stock cannot be negative.' });
+  }
+  const openingStock = roundQty(openingRaw);
+
+  let foilWidthMm: number | null = null;
+  if (b.foil_width_mm !== undefined && b.foil_width_mm !== null && b.foil_width_mm !== '') {
+    const w = Number(b.foil_width_mm);
+    if (!Number.isFinite(w) || w <= 0) {
+      return res.status(400).json({ error: 'Foil width must be greater than 0 mm.' });
+    }
+    foilWidthMm = roundQty(w);
+  }
+
+  let foilRollLengthM: number | null = null;
+  if (b.foil_roll_length_m !== undefined && b.foil_roll_length_m !== null && b.foil_roll_length_m !== '') {
+    const len = Number(b.foil_roll_length_m);
+    if (!Number.isFinite(len) || len <= 0) {
+      return res.status(400).json({ error: 'Foil roll length must be greater than 0 metres.' });
+    }
+    foilRollLengthM = roundQty(len);
+  }
+
+  const foilColour = stockType.is_foil ? String(b.foil_colour || '').trim() : '';
+  if (!stockType.is_foil) {
+    foilWidthMm = null;
+    foilRollLengthM = null;
+  }
+
+  const now = nowIST();
+  const openDate = todayISO();
+
+  const id = withAuditActor(db, actorOf(req), () => {
+    const info = db
+      .prepare(
+        `INSERT INTO stock_items
+          (name, type_id, unit_id, reorder_level, foil_colour, foil_width_mm, foil_roll_length_m, location, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        name,
+        typeId,
+        unitId,
+        reorderLevel,
+        foilColour,
+        foilWidthMm,
+        foilRollLengthM,
+        String(b.location || '').trim(),
+        String(b.notes || '').trim(),
+        now,
+        now
+      );
+    const newItemId = Number(info.lastInsertRowid);
+
+    if (openingStock > 0) {
+      db.prepare(
+        `INSERT INTO stock_movements
+          (item_id, movement_date, movement_type, quantity, quantity_delta, counted_quantity, source, purchase_id, expense_id, reason, job_id, notes, created_at, updated_at)
+         VALUES (?, ?, 'in', ?, ?, NULL, 'Opening stock', NULL, NULL, '', NULL, 'Opening stock', ?, ?)`
+      ).run(newItemId, openDate, openingStock, openingStock, now, now);
+    }
+
+    return newItemId;
+  });
+
+  res.status(201).json({ id });
+});
+
+coreRouter.put('/stock-items/:id', (req, res) => {
+  const id = Number(req.params.id);
+  const db = getDb();
+  const existing = db
+    .prepare('SELECT * FROM stock_items WHERE id = ? AND deleted_at IS NULL')
+    .get(id) as any;
+  if (!existing) return res.status(404).json({ error: 'Stock item not found.' });
+
+  const b = req.body || {};
+  const name = b.name !== undefined ? String(b.name || '').trim() : existing.name;
+  if (!name) return res.status(400).json({ error: 'Stock item name is required.' });
+
+  const dup = db
+    .prepare('SELECT id FROM stock_items WHERE LOWER(name) = LOWER(?) AND deleted_at IS NULL AND id != ?')
+    .get(name, id);
+  if (dup) {
+    return res.status(409).json({ error: `An active stock item named "${name}" already exists.` });
+  }
+
+  const typeId = b.type_id !== undefined ? Number(b.type_id) : existing.type_id;
+  const stockType = db.prepare('SELECT * FROM stock_types WHERE id = ?').get(typeId) as any;
+  if (!stockType) return res.status(400).json({ error: 'Please select a valid stock type.' });
+
+  const unitId = b.unit_id !== undefined ? Number(b.unit_id) : existing.unit_id;
+  const stockUnit = db.prepare('SELECT * FROM stock_units WHERE id = ?').get(unitId) as any;
+  if (!stockUnit) return res.status(400).json({ error: 'Please select a valid stock unit.' });
+
+  let reorderLevel = Number(existing.reorder_level) || 0;
+  if (b.reorder_level !== undefined) {
+    const reqReorder = b.reorder_level === '' || b.reorder_level === null ? 0 : Number(b.reorder_level);
+    if (!Number.isFinite(reqReorder) || reqReorder < 0) {
+      return res.status(400).json({ error: 'Reorder level must be 0 or greater.' });
+    }
+    if (req.user?.role !== 'Admin' && reqReorder !== reorderLevel) {
+      return res.status(403).json({ error: 'Only Admin can change the reorder level.' });
+    }
+    if (req.user?.role === 'Admin') {
+      reorderLevel = roundQty(reqReorder);
+    }
+  }
+
+  let foilWidthMm: number | null = existing.foil_width_mm;
+  if (b.foil_width_mm !== undefined) {
+    if (b.foil_width_mm === null || b.foil_width_mm === '') {
+      foilWidthMm = null;
+    } else {
+      const w = Number(b.foil_width_mm);
+      if (!Number.isFinite(w) || w <= 0) {
+        return res.status(400).json({ error: 'Foil width must be greater than 0 mm.' });
+      }
+      foilWidthMm = roundQty(w);
+    }
+  }
+
+  let foilRollLengthM: number | null = existing.foil_roll_length_m;
+  if (b.foil_roll_length_m !== undefined) {
+    if (b.foil_roll_length_m === null || b.foil_roll_length_m === '') {
+      foilRollLengthM = null;
+    } else {
+      const len = Number(b.foil_roll_length_m);
+      if (!Number.isFinite(len) || len <= 0) {
+        return res.status(400).json({ error: 'Foil roll length must be greater than 0 metres.' });
+      }
+      foilRollLengthM = roundQty(len);
+    }
+  }
+
+  const foilColour = stockType.is_foil
+    ? b.foil_colour !== undefined
+      ? String(b.foil_colour || '').trim()
+      : existing.foil_colour
+    : '';
+  if (!stockType.is_foil) {
+    foilWidthMm = null;
+    foilRollLengthM = null;
+  }
+
+  withAuditActor(db, actorOf(req), () => {
+    db.prepare(
+      `UPDATE stock_items
+       SET name = ?, type_id = ?, unit_id = ?, reorder_level = ?, foil_colour = ?, foil_width_mm = ?, foil_roll_length_m = ?, location = ?, notes = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(
+      name,
+      typeId,
+      unitId,
+      reorderLevel,
+      foilColour,
+      foilWidthMm,
+      foilRollLengthM,
+      b.location !== undefined ? String(b.location || '').trim() : existing.location,
+      b.notes !== undefined ? String(b.notes || '').trim() : existing.notes,
+      nowIST(),
+      id
+    );
+  });
+
+  res.json({ ok: true });
+});
+
+coreRouter.delete('/stock-items/:id', requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const db = getDb();
+  const existing = db.prepare('SELECT id FROM stock_items WHERE id = ? AND deleted_at IS NULL').get(id);
+  if (!existing) return res.status(404).json({ error: 'Stock item not found.' });
+
+  const now = nowIST();
+  withAuditActor(db, actorOf(req), () => {
+    db.prepare('UPDATE stock_items SET deleted_at = ?, deleted_by = ?, updated_at = ? WHERE id = ?').run(
+      now,
+      actorOf(req).username,
+      now,
+      id
+    );
+  });
+
+  res.json({ ok: true });
+});
+
+coreRouter.get('/stock-movements', (req, res) => {
+  const db = getDb();
+  const itemIdFilter = req.query.itemId ? Number(req.query.itemId) : null;
+  const whereExtra = itemIdFilter ? ' AND sm.item_id = ?' : '';
+  const params = itemIdFilter ? [itemIdFilter] : [];
+
+  const rows = db
+    .prepare(
+      `SELECT sm.*,
+        si.name as item_name,
+        si.type_id as item_type_id,
+        st.name as type_name,
+        st.is_hidden as type_is_hidden,
+        su.name as unit_name,
+        su.is_hidden as unit_is_hidden,
+        p.bill_no as purchase_bill_no,
+        p.purchase_date as purchase_date,
+        p.deleted_at as purchase_deleted_at,
+        e.paid_to as expense_paid_to,
+        e.expense_date as expense_date,
+        e.deleted_at as expense_deleted_at,
+        j.job_no as job_no,
+        j.deleted_at as job_deleted_at
+       FROM stock_movements sm
+       JOIN stock_items si ON si.id = sm.item_id
+       JOIN stock_types st ON st.id = si.type_id
+       JOIN stock_units su ON su.id = si.unit_id
+       LEFT JOIN purchases p ON p.id = sm.purchase_id
+       LEFT JOIN expenses e ON e.id = sm.expense_id
+       LEFT JOIN job_orders j ON j.id = sm.job_id
+       WHERE sm.deleted_at IS NULL AND si.deleted_at IS NULL ${whereExtra}
+       ORDER BY sm.movement_date DESC, sm.id DESC`
+    )
+    .all(...params);
+  res.json(rows);
+});
+
+coreRouter.post('/stock-movements', (req, res) => {
+  const b = req.body || {};
+  const db = getDb();
+
+  const itemId = Number(b.item_id);
+  const item = db
+    .prepare('SELECT * FROM stock_items WHERE id = ? AND deleted_at IS NULL')
+    .get(itemId) as any;
+  if (!item) return res.status(400).json({ error: 'Please select a valid active stock item.' });
+
+  const mDate = parseToIsoDate(b.movement_date || todayISO(), 'Movement Date');
+  if (mDate.error) return res.status(400).json({ error: mDate.error });
+
+  const movementType = b.movement_type;
+  if (movementType !== 'in' && movementType !== 'out' && movementType !== 'adjustment') {
+    return res.status(400).json({ error: 'Movement type must be in, out, or adjustment.' });
+  }
+
+  let source = '';
+  let purchaseId: number | null = null;
+  let expenseId: number | null = null;
+  let reason = '';
+  let jobId: number | null = null;
+  let cleanQty = 0;
+  let countedQty: number | null = null;
+
+  if (movementType === 'in') {
+    const q = Number(b.quantity);
+    if (!Number.isFinite(q) || q <= 0) {
+      return res.status(400).json({ error: 'Quantity must be greater than 0.' });
+    }
+    cleanQty = roundQty(q);
+
+    source = typeof b.source === 'string' ? b.source.trim() : 'Opening stock';
+    if (!VALID_STOCK_IN_SOURCES.has(source)) {
+      return res.status(400).json({ error: 'Invalid stock-in source.' });
+    }
+
+    if (source === 'Linked to a Purchase') {
+      purchaseId = Number(b.purchase_id);
+      const p = db
+        .prepare('SELECT id FROM purchases WHERE id = ? AND deleted_at IS NULL')
+        .get(purchaseId);
+      if (!p) return res.status(400).json({ error: 'Please select a valid active purchase bill.' });
+    } else if (source === 'Linked to an Expense') {
+      expenseId = Number(b.expense_id);
+      const e = db
+        .prepare('SELECT id FROM expenses WHERE id = ? AND deleted_at IS NULL')
+        .get(expenseId);
+      if (!e) return res.status(400).json({ error: 'Please select a valid active expense.' });
+    }
+  } else if (movementType === 'out') {
+    const q = Number(b.quantity);
+    if (!Number.isFinite(q) || q <= 0) {
+      return res.status(400).json({ error: 'Quantity must be greater than 0.' });
+    }
+    cleanQty = roundQty(q);
+
+    reason = typeof b.reason === 'string' ? b.reason.trim() : '';
+    if (!VALID_STOCK_OUT_REASONS.has(reason)) {
+      return res.status(400).json({ error: 'Please select a valid stock-out reason.' });
+    }
+
+    if (b.job_id) {
+      jobId = Number(b.job_id);
+      const j = db
+        .prepare('SELECT id FROM job_orders WHERE id = ? AND deleted_at IS NULL')
+        .get(jobId);
+      if (!j) return res.status(400).json({ error: 'Please select a valid active job order.' });
+    }
+  } else {
+    const counted = Number(b.counted_quantity);
+    if (!Number.isFinite(counted) || counted < 0) {
+      return res.status(400).json({ error: 'Counted quantity must be 0 or greater.' });
+    }
+    countedQty = roundQty(counted);
+    reason = String(b.reason || '').trim();
+    if (!reason) {
+      return res.status(400).json({ error: 'Reason for physical count adjustment is required.' });
+    }
+  }
+
+  const now = nowIST();
+  const outcome = withAuditActor(db, actorOf(req), () => {
+    const currentStock = roundQty(
+      (
+        db
+          .prepare('SELECT COALESCE(SUM(quantity_delta), 0) as s FROM stock_movements WHERE item_id = ? AND deleted_at IS NULL')
+          .get(itemId) as { s: number }
+      ).s
+    );
+
+    let quantity = cleanQty;
+    let quantityDelta = cleanQty;
+
+    if (movementType === 'out') {
+      const nextStock = roundQty(currentStock - cleanQty);
+      if (nextStock < 0) {
+        return {
+          error: `Insufficient stock for "${item.name}": available ${currentStock}, cannot remove ${cleanQty}.`,
+        };
+      }
+      quantityDelta = roundQty(-cleanQty);
+    } else if (movementType === 'adjustment' && countedQty !== null) {
+      const delta = roundQty(countedQty - currentStock);
+      if (Math.abs(delta) < 0.0001) {
+        return {
+          error: `No change: counted quantity (${countedQty}) already matches current stock (${currentStock}).`,
+        };
+      }
+      quantity = roundQty(Math.abs(delta));
+      quantityDelta = delta;
+    }
+
+    const info = db
+      .prepare(
+        `INSERT INTO stock_movements
+          (item_id, movement_date, movement_type, quantity, quantity_delta, counted_quantity, source, purchase_id, expense_id, reason, job_id, notes, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        itemId,
+        mDate.value,
+        movementType,
+        quantity,
+        quantityDelta,
+        countedQty,
+        source,
+        purchaseId,
+        expenseId,
+        reason,
+        jobId,
+        String(b.notes || '').trim(),
+        now,
+        now
+      );
+    return { id: Number(info.lastInsertRowid) };
+  });
+
+  if ('error' in outcome && outcome.error) {
+    return res.status(400).json({ error: outcome.error });
+  }
+  res.status(201).json({ id: outcome.id });
+});
+
+coreRouter.put('/stock-movements/:id', (req, res) => {
+  const id = Number(req.params.id);
+  const db = getDb();
+  const existing = db
+    .prepare('SELECT * FROM stock_movements WHERE id = ? AND deleted_at IS NULL')
+    .get(id) as any;
+  if (!existing) return res.status(404).json({ error: 'Stock movement not found.' });
+
+  const item = db
+    .prepare('SELECT * FROM stock_items WHERE id = ? AND deleted_at IS NULL')
+    .get(existing.item_id) as any;
+  if (!item) return res.status(404).json({ error: 'Stock item not found.' });
+
+  const b = req.body || {};
+  const mDate = parseToIsoDate(b.movement_date ?? existing.movement_date, 'Movement Date');
+  if (mDate.error) return res.status(400).json({ error: mDate.error });
+
+  const movementType = existing.movement_type as 'in' | 'out' | 'adjustment';
+  let source = existing.source;
+  let purchaseId: number | null = existing.purchase_id;
+  let expenseId: number | null = existing.expense_id;
+  let reason = existing.reason;
+  let jobId: number | null = existing.job_id;
+  let cleanQty = Number(existing.quantity) || 0;
+  let countedQty: number | null = existing.counted_quantity;
+
+  if (movementType === 'in') {
+    if (b.quantity !== undefined) {
+      const q = Number(b.quantity);
+      if (!Number.isFinite(q) || q <= 0) {
+        return res.status(400).json({ error: 'Quantity must be greater than 0.' });
+      }
+      cleanQty = roundQty(q);
+    }
+    if (b.source !== undefined) {
+      source = String(b.source || '').trim();
+      if (!VALID_STOCK_IN_SOURCES.has(source)) {
+        return res.status(400).json({ error: 'Invalid stock-in source.' });
+      }
+      if (source === 'Opening stock') {
+        purchaseId = null;
+        expenseId = null;
+      } else if (source === 'Linked to a Purchase') {
+        expenseId = null;
+        purchaseId = b.purchase_id !== undefined ? Number(b.purchase_id) : existing.purchase_id;
+        const p = db.prepare('SELECT id FROM purchases WHERE id = ? AND deleted_at IS NULL').get(purchaseId);
+        if (!p) return res.status(400).json({ error: 'Please select a valid active purchase bill.' });
+      } else if (source === 'Linked to an Expense') {
+        purchaseId = null;
+        expenseId = b.expense_id !== undefined ? Number(b.expense_id) : existing.expense_id;
+        const e = db.prepare('SELECT id FROM expenses WHERE id = ? AND deleted_at IS NULL').get(expenseId);
+        if (!e) return res.status(400).json({ error: 'Please select a valid active expense.' });
+      }
+    }
+  } else if (movementType === 'out') {
+    if (b.quantity !== undefined) {
+      const q = Number(b.quantity);
+      if (!Number.isFinite(q) || q <= 0) {
+        return res.status(400).json({ error: 'Quantity must be greater than 0.' });
+      }
+      cleanQty = roundQty(q);
+    }
+    if (b.reason !== undefined) {
+      reason = String(b.reason || '').trim();
+      if (!VALID_STOCK_OUT_REASONS.has(reason)) {
+        return res.status(400).json({ error: 'Please select a valid stock-out reason.' });
+      }
+    }
+    if (b.job_id !== undefined) {
+      jobId = b.job_id ? Number(b.job_id) : null;
+      if (jobId !== null) {
+        const j = db.prepare('SELECT id FROM job_orders WHERE id = ? AND deleted_at IS NULL').get(jobId);
+        if (!j) return res.status(400).json({ error: 'Please select a valid active job order.' });
+      }
+    }
+  } else {
+    if (b.counted_quantity !== undefined) {
+      const counted = Number(b.counted_quantity);
+      if (!Number.isFinite(counted) || counted < 0) {
+        return res.status(400).json({ error: 'Counted quantity must be 0 or greater.' });
+      }
+      countedQty = roundQty(counted);
+    }
+    if (b.reason !== undefined) {
+      reason = String(b.reason || '').trim();
+      if (!reason) return res.status(400).json({ error: 'Reason for physical count adjustment is required.' });
+    }
+  }
+
+  const outcome = withAuditActor(db, actorOf(req), () => {
+    const otherStock = roundQty(
+      (
+        db
+          .prepare('SELECT COALESCE(SUM(quantity_delta), 0) as s FROM stock_movements WHERE item_id = ? AND deleted_at IS NULL AND id != ?')
+          .get(existing.item_id, id) as { s: number }
+      ).s
+    );
+
+    let quantity = cleanQty;
+    let quantityDelta = cleanQty;
+
+    if (movementType === 'out') {
+      quantityDelta = roundQty(-cleanQty);
+    } else if (movementType === 'adjustment' && countedQty !== null) {
+      const delta = roundQty(countedQty - otherStock);
+      if (Math.abs(delta) < 0.0001) {
+        return { error: `No change: counted quantity (${countedQty}) already matches current stock.` };
+      }
+      quantity = roundQty(Math.abs(delta));
+      quantityDelta = delta;
+    }
+
+    if (roundQty(otherStock + quantityDelta) < 0) {
+      return { error: `Cannot update movement: stock for "${item.name}" would become negative.` };
+    }
+
+    db.prepare(
+      `UPDATE stock_movements
+       SET movement_date = ?, quantity = ?, quantity_delta = ?, counted_quantity = ?, source = ?, purchase_id = ?, expense_id = ?, reason = ?, job_id = ?, notes = ?, updated_at = ?
+       WHERE id = ?`
+    ).run(
+      mDate.value,
+      quantity,
+      quantityDelta,
+      countedQty,
+      source,
+      purchaseId,
+      expenseId,
+      reason,
+      jobId,
+      b.notes !== undefined ? String(b.notes || '').trim() : existing.notes,
+      nowIST(),
+      id
+    );
+    return { ok: true };
+  });
+
+  if ('error' in outcome && outcome.error) {
+    return res.status(400).json({ error: outcome.error });
+  }
+  res.json({ ok: true });
+});
+
+coreRouter.delete('/stock-movements/:id', requireAdmin, (req, res) => {
+  const id = Number(req.params.id);
+  const db = getDb();
+  const existing = db
+    .prepare('SELECT * FROM stock_movements WHERE id = ? AND deleted_at IS NULL')
+    .get(id) as any;
+  if (!existing) return res.status(404).json({ error: 'Stock movement not found.' });
+
+  const now = nowIST();
+  const outcome = withAuditActor(db, actorOf(req), () => {
+    const remainingStock = roundQty(
+      (
+        db
+          .prepare('SELECT COALESCE(SUM(quantity_delta), 0) as s FROM stock_movements WHERE item_id = ? AND deleted_at IS NULL AND id != ?')
+          .get(existing.item_id, id) as { s: number }
+      ).s
+    );
+    if (remainingStock < 0) {
+      return {
+        error: 'Cannot delete this movement because remaining stock for the item would become negative.',
+      };
+    }
+
+    db.prepare('UPDATE stock_movements SET deleted_at = ?, deleted_by = ?, updated_at = ? WHERE id = ?').run(
+      now,
+      actorOf(req).username,
+      now,
+      id
+    );
+    return { ok: true };
+  });
+
+  if ('error' in outcome && outcome.error) {
+    return res.status(400).json({ error: outcome.error });
+  }
+  res.json({ ok: true });
 });

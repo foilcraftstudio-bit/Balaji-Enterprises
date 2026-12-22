@@ -34,6 +34,11 @@ export const TRACKED_TABLES: TrackedTableSpec[] = [
       'default_hsn_sac',
       'bank_details',
       'invoice_terms',
+      'gst_bill_due_soon_days',
+      'gst_bill_overdue_days',
+      'non_gst_bill_due_soon_days',
+      'non_gst_bill_overdue_days',
+      'gst_credit_risk_days',
     ],
   },
   {
@@ -123,6 +128,67 @@ export const TRACKED_TABLES: TrackedTableSpec[] = [
     table: 'follow_ups',
     labelField: 'title',
     trackedColumns: ['customer_id', 'job_id', 'title', 'due_date', 'status', 'notes'],
+  },
+  {
+    table: 'expense_categories',
+    labelField: 'name',
+    hasSoftDelete: false,
+    trackedColumns: ['name', 'include_in_pnl', 'is_hidden', 'sort_order'],
+  },
+  {
+    table: 'expense_templates',
+    labelField: 'name',
+    trackedColumns: ['name', 'category_id', 'default_amount', 'due_day', 'payment_mode', 'paid_to', 'notes', 'is_paused'],
+  },
+  {
+    table: 'expenses',
+    labelField: 'paid_to',
+    trackedColumns: ['expense_date', 'category_id', 'template_id', 'amount', 'gst_amount', 'total', 'payment_mode', 'paid_to', 'notes'],
+  },
+  {
+    table: 'stock_types',
+    labelField: 'name',
+    hasSoftDelete: false,
+    trackedColumns: ['name', 'is_hidden', 'is_foil', 'sort_order'],
+  },
+  {
+    table: 'stock_units',
+    labelField: 'name',
+    hasSoftDelete: false,
+    trackedColumns: ['name', 'is_hidden', 'sort_order'],
+  },
+  {
+    table: 'stock_items',
+    labelField: 'name',
+    trackedColumns: [
+      'name',
+      'type_id',
+      'unit_id',
+      'reorder_level',
+      'foil_colour',
+      'foil_width_mm',
+      'foil_roll_length_m',
+      'location',
+      'notes',
+    ],
+  },
+  {
+    table: 'stock_movements',
+    labelField: 'movement_type',
+    trackedColumns: [
+      'item_id',
+      'movement_date',
+      'movement_type',
+      'quantity',
+      'quantity_delta',
+      'counted_quantity',
+      'source',
+      'purchase_id',
+      'expense_id',
+      'reason',
+      'job_id',
+      'notes',
+    ],
   },
 ];
 
@@ -348,6 +414,11 @@ export function initSchema(db: DatabaseSync): void {
       bank_details TEXT NOT NULL DEFAULT '',
       invoice_terms TEXT NOT NULL DEFAULT '',
       logo_data_url TEXT NOT NULL DEFAULT '',
+      gst_bill_due_soon_days INTEGER NOT NULL DEFAULT 20,
+      gst_bill_overdue_days INTEGER NOT NULL DEFAULT 30,
+      non_gst_bill_due_soon_days INTEGER NOT NULL DEFAULT 150,
+      non_gst_bill_overdue_days INTEGER NOT NULL DEFAULT 180,
+      gst_credit_risk_days INTEGER NOT NULL DEFAULT 150,
       updated_at TEXT NOT NULL
     );
 
@@ -541,10 +612,308 @@ export function initSchema(db: DatabaseSync): void {
     db.exec("ALTER TABLE settings ADD COLUMN logo_data_url TEXT NOT NULL DEFAULT '';");
   }
 
+  // Safe idempotent Item 8b migration: add vendor payment alert threshold columns with pre-item8b backup
+  const settingsColsAfter7 = db.prepare('PRAGMA table_info(settings)').all() as Array<{ name: string }>;
+  const hasGstDueSoon = settingsColsAfter7.some((c) => c.name === 'gst_bill_due_soon_days');
+  const hasGstOverdue = settingsColsAfter7.some((c) => c.name === 'gst_bill_overdue_days');
+  const hasNonGstDueSoon = settingsColsAfter7.some((c) => c.name === 'non_gst_bill_due_soon_days');
+  const hasNonGstOverdue = settingsColsAfter7.some((c) => c.name === 'non_gst_bill_overdue_days');
+  const hasGstCreditRisk = settingsColsAfter7.some((c) => c.name === 'gst_credit_risk_days');
+
+  if (!hasGstDueSoon || !hasGstOverdue || !hasNonGstDueSoon || !hasNonGstOverdue || !hasGstCreditRisk) {
+    const existingSettingsCount = (db.prepare('SELECT COUNT(*) as cnt FROM settings').get() as { cnt: number }).cnt;
+    const existingJobsCount = (db.prepare('SELECT COUNT(*) as cnt FROM job_orders').get() as { cnt: number }).cnt;
+    const existingPurchasesCount = (db.prepare('SELECT COUNT(*) as cnt FROM purchases').get() as { cnt: number }).cnt;
+    if (existingSettingsCount > 0 || existingJobsCount > 0 || existingPurchasesCount > 0) {
+      const backupsDir = getBackupsDir();
+      fs.mkdirSync(backupsDir, { recursive: true });
+      const hasPreItem8b = fs.readdirSync(backupsDir).some((f) => f.startsWith('crm-pre-item8b'));
+      if (!hasPreItem8b && fs.existsSync(getDbPath())) {
+        const preBackupPath = path.join(backupsDir, `crm-pre-item8b-${todayISO()}.db`);
+        try {
+          db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        } catch {
+          // ignore if read-only or busy
+        }
+        fs.copyFileSync(getDbPath(), preBackupPath);
+      }
+    }
+    if (!hasGstDueSoon) {
+      db.exec('ALTER TABLE settings ADD COLUMN gst_bill_due_soon_days INTEGER NOT NULL DEFAULT 20;');
+    }
+    if (!hasGstOverdue) {
+      db.exec('ALTER TABLE settings ADD COLUMN gst_bill_overdue_days INTEGER NOT NULL DEFAULT 30;');
+    }
+    if (!hasNonGstDueSoon) {
+      db.exec('ALTER TABLE settings ADD COLUMN non_gst_bill_due_soon_days INTEGER NOT NULL DEFAULT 150;');
+    }
+    if (!hasNonGstOverdue) {
+      db.exec('ALTER TABLE settings ADD COLUMN non_gst_bill_overdue_days INTEGER NOT NULL DEFAULT 180;');
+    }
+    if (!hasGstCreditRisk) {
+      db.exec('ALTER TABLE settings ADD COLUMN gst_credit_risk_days INTEGER NOT NULL DEFAULT 150;');
+    }
+  }
+
+  // Safe idempotent Item 8 migration check BEFORE inserting default settings row on fresh DBs
+  const item8Tables = db
+    .prepare(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('expense_categories', 'expense_templates', 'expenses')"
+    )
+    .all() as Array<{ name: string }>;
+
+  if (item8Tables.length < 3) {
+    const existingCustomersCount = (db.prepare('SELECT COUNT(*) as cnt FROM customers').get() as { cnt: number }).cnt;
+    const existingJobsCount = (db.prepare('SELECT COUNT(*) as cnt FROM job_orders').get() as { cnt: number }).cnt;
+    const existingPurchasesCount = (db.prepare('SELECT COUNT(*) as cnt FROM purchases').get() as { cnt: number }).cnt;
+    const existingSettingsCount = (db.prepare('SELECT COUNT(*) as cnt FROM settings').get() as { cnt: number }).cnt;
+    if (existingCustomersCount > 0 || existingJobsCount > 0 || existingPurchasesCount > 0 || existingSettingsCount > 0) {
+      const backupsDir = getBackupsDir();
+      fs.mkdirSync(backupsDir, { recursive: true });
+      const hasPreItem8 = fs
+        .readdirSync(backupsDir)
+        .some((f) => f.startsWith('crm-pre-item8') && !f.startsWith('crm-pre-item8b'));
+      if (!hasPreItem8 && fs.existsSync(getDbPath())) {
+        const preBackupPath = path.join(backupsDir, `crm-pre-item8-${todayISO()}.db`);
+        try {
+          db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        } catch {
+          // ignore if read-only or busy
+        }
+        fs.copyFileSync(getDbPath(), preBackupPath);
+      }
+    }
+  }
+
+  // Safe idempotent Item 9 migration check BEFORE inserting default settings row on fresh DBs
+  const item9Tables = db
+    .prepare(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('stock_types', 'stock_units', 'stock_items', 'stock_movements')"
+    )
+    .all() as Array<{ name: string }>;
+
+  if (item9Tables.length < 4) {
+    const existingCustomersCount = (db.prepare('SELECT COUNT(*) as cnt FROM customers').get() as { cnt: number }).cnt;
+    const existingJobsCount = (db.prepare('SELECT COUNT(*) as cnt FROM job_orders').get() as { cnt: number }).cnt;
+    const existingPurchasesCount = (db.prepare('SELECT COUNT(*) as cnt FROM purchases').get() as { cnt: number }).cnt;
+    const existingSettingsCount = (db.prepare('SELECT COUNT(*) as cnt FROM settings').get() as { cnt: number }).cnt;
+    if (existingCustomersCount > 0 || existingJobsCount > 0 || existingPurchasesCount > 0 || existingSettingsCount > 0) {
+      const backupsDir = getBackupsDir();
+      fs.mkdirSync(backupsDir, { recursive: true });
+      const hasPreItem9 = fs.readdirSync(backupsDir).some((f) => f.startsWith('crm-pre-item9'));
+      if (!hasPreItem9 && fs.existsSync(getDbPath())) {
+        const preBackupPath = path.join(backupsDir, `crm-pre-item9-${todayISO()}.db`);
+        try {
+          db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        } catch {
+          // ignore if read-only or busy
+        }
+        fs.copyFileSync(getDbPath(), preBackupPath);
+      }
+    }
+  }
+
   db.prepare(
-    `INSERT OR IGNORE INTO settings (id, business_name, trade_name, gstin, state_code, address, phone, email, default_hsn_sac, bank_details, invoice_terms, logo_data_url, updated_at)
-     VALUES (1, 'Balaji Enterprises', '', '', '27', '', '', '', '', '', '', '', ?)`
+    `INSERT OR IGNORE INTO settings (
+       id, business_name, trade_name, gstin, state_code, address, phone, email, default_hsn_sac,
+       bank_details, invoice_terms, logo_data_url,
+       gst_bill_due_soon_days, gst_bill_overdue_days, non_gst_bill_due_soon_days, non_gst_bill_overdue_days, gst_credit_risk_days,
+       updated_at
+     )
+     VALUES (1, 'Balaji Enterprises', '', '', '27', '', '', '', '', '', '', '', 20, 30, 150, 180, 150, ?)`
   ).run(nowIST());
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS expense_categories (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      include_in_pnl INTEGER NOT NULL DEFAULT 1,
+      is_hidden INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS expense_templates (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      category_id INTEGER NOT NULL REFERENCES expense_categories(id),
+      default_amount REAL NOT NULL DEFAULT 0,
+      due_day INTEGER NOT NULL DEFAULT 1 CHECK (due_day BETWEEN 1 AND 31),
+      payment_mode TEXT NOT NULL DEFAULT 'Cash' CHECK (payment_mode IN ('Cash', 'UPI', 'Bank', 'Cheque')),
+      paid_to TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      is_paused INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      deleted_at TEXT DEFAULT NULL,
+      deleted_by TEXT DEFAULT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS expenses (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      expense_date TEXT NOT NULL,
+      category_id INTEGER NOT NULL REFERENCES expense_categories(id),
+      template_id INTEGER DEFAULT NULL REFERENCES expense_templates(id),
+      amount REAL NOT NULL,
+      gst_amount REAL NOT NULL DEFAULT 0,
+      total REAL NOT NULL,
+      payment_mode TEXT NOT NULL DEFAULT 'Cash' CHECK (payment_mode IN ('Cash', 'UPI', 'Bank', 'Cheque')),
+      paid_to TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      deleted_at TEXT DEFAULT NULL,
+      deleted_by TEXT DEFAULT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_expenses_date ON expenses(expense_date);
+    CREATE INDEX IF NOT EXISTS idx_expenses_cat ON expenses(category_id);
+    CREATE INDEX IF NOT EXISTS idx_expenses_tpl ON expenses(template_id);
+  `);
+
+  const existingCategoryCount = (
+    db.prepare('SELECT COUNT(*) as cnt FROM expense_categories').get() as { cnt: number }
+  ).cnt;
+  if (existingCategoryCount === 0) {
+    const defaultCategories = [
+      'Rent',
+      'Electricity',
+      'Paper and Materials',
+      'Foil Rolls',
+      'Dies and Blocks',
+      'Packing Material',
+      'Outsourced Job Work',
+      'Machine Repair and Maintenance',
+      'Transport and Delivery',
+      'Office and Stationery',
+      'Tea and Food',
+      'Telephone and Internet',
+      'Salary and Wages',
+      'Other',
+    ];
+    const now = nowIST();
+    const insertCat = db.prepare(
+      `INSERT INTO expense_categories (name, include_in_pnl, is_hidden, sort_order, created_at, updated_at)
+       VALUES (?, 1, 0, ?, ?, ?)`
+    );
+    defaultCategories.forEach((catName, idx) => {
+      insertCat.run(catName, idx + 1, now, now);
+    });
+  }
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS stock_types (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      is_hidden INTEGER NOT NULL DEFAULT 0,
+      is_foil INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS stock_units (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL UNIQUE,
+      is_hidden INTEGER NOT NULL DEFAULT 0,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS stock_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      type_id INTEGER NOT NULL REFERENCES stock_types(id),
+      unit_id INTEGER NOT NULL REFERENCES stock_units(id),
+      reorder_level REAL NOT NULL DEFAULT 0,
+      foil_colour TEXT NOT NULL DEFAULT '',
+      foil_width_mm REAL DEFAULT NULL,
+      foil_roll_length_m REAL DEFAULT NULL,
+      location TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      deleted_at TEXT DEFAULT NULL,
+      deleted_by TEXT DEFAULT NULL
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_stock_items_active_name
+      ON stock_items(LOWER(name)) WHERE deleted_at IS NULL;
+
+    CREATE TABLE IF NOT EXISTS stock_movements (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      item_id INTEGER NOT NULL REFERENCES stock_items(id),
+      movement_date TEXT NOT NULL,
+      movement_type TEXT NOT NULL CHECK (movement_type IN ('in', 'out', 'adjustment')),
+      quantity REAL NOT NULL,
+      quantity_delta REAL NOT NULL,
+      counted_quantity REAL DEFAULT NULL,
+      source TEXT NOT NULL DEFAULT '',
+      purchase_id INTEGER DEFAULT NULL REFERENCES purchases(id),
+      expense_id INTEGER DEFAULT NULL REFERENCES expenses(id),
+      reason TEXT NOT NULL DEFAULT '',
+      job_id INTEGER DEFAULT NULL REFERENCES job_orders(id),
+      notes TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      deleted_at TEXT DEFAULT NULL,
+      deleted_by TEXT DEFAULT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_stock_items_type ON stock_items(type_id);
+    CREATE INDEX IF NOT EXISTS idx_stock_movements_item_date ON stock_movements(item_id, movement_date);
+  `);
+
+  const existingStockTypeCount = (
+    db.prepare('SELECT COUNT(*) as cnt FROM stock_types').get() as { cnt: number }
+  ).cnt;
+  if (existingStockTypeCount === 0) {
+    const defaultStockTypes: Array<{ name: string; isFoil: number }> = [
+      { name: 'Foil', isFoil: 1 },
+      { name: 'Paper and Board', isFoil: 0 },
+      { name: 'Ink and Chemicals', isFoil: 0 },
+      { name: 'Consumables', isFoil: 0 },
+      { name: 'Dies and Blocks', isFoil: 0 },
+      { name: 'Machine Parts', isFoil: 0 },
+      { name: 'Assets (peripherals and tools)', isFoil: 0 },
+    ];
+    const now = nowIST();
+    const insertType = db.prepare(
+      `INSERT INTO stock_types (name, is_hidden, is_foil, sort_order, created_at, updated_at)
+       VALUES (?, 0, ?, ?, ?, ?)`
+    );
+    defaultStockTypes.forEach((st, idx) => {
+      insertType.run(st.name, st.isFoil, idx + 1, now, now);
+    });
+  }
+
+  const existingStockUnitCount = (
+    db.prepare('SELECT COUNT(*) as cnt FROM stock_units').get() as { cnt: number }
+  ).cnt;
+  if (existingStockUnitCount === 0) {
+    const defaultUnits = [
+      'Piece',
+      'Item',
+      'Roll',
+      'Metre',
+      'Sheet',
+      'Kg',
+      'Litre',
+      'Box',
+      'Packet',
+      'Set',
+    ];
+    const now = nowIST();
+    const insertUnit = db.prepare(
+      `INSERT INTO stock_units (name, is_hidden, sort_order, created_at, updated_at)
+       VALUES (?, 0, ?, ?, ?)`
+    );
+    defaultUnits.forEach((unitName, idx) => {
+      insertUnit.run(unitName, idx + 1, now, now);
+    });
+  }
 
   for (const spec of TRACKED_TABLES) {
     db.exec(buildAuditTriggersSql(spec));

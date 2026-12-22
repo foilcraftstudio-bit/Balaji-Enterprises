@@ -1,6 +1,6 @@
 # Project Status — Murugan Enterprise CRM
 
-Last updated: 2026-12-21
+Last updated: 2026-12-22
 
 ## Done
 - [x] SQLite database (`./data/crm.db`) with automatic audit triggers (`INSERT`, `UPDATE`, `SOFT DELETE`, `RESTORE`)
@@ -24,12 +24,15 @@ Last updated: 2026-12-21
 - [x] UI Upgrade Item 5b: Date filters (`This month`, `Last month`, `This financial year`, `All time`, custom From/To), Job Date / Delivery Date switch, Status & `Hide Quote jobs` filters, live Totals bars, and Admin-only filtered CSV/Excel exports on **Job Orders** (`JobsPage.tsx`, shared across Board & Table) and **Purchases** (`PurchasesPage.tsx`), backed by `src/utils/listFilters.ts`, `src/utils/listExport.ts`, and Item 5b tests (no server/schema/trigger changes)
 - [x] UI Upgrade Item 6: Frontend-only UI Polish (`ToastProvider.tsx` 3s success / persistent error, `Skeleton.tsx` loading skeletons, `EmptyState.tsx` with action button, `StatusBadge.tsx` + `statusStyles.ts` consistent colours with text labels, top-bar Dark Mode toggle remembered in `localStorage`, `PrintableJobDocuments.tsx` + `@media print` white/black invoice guarantee, `ConfirmDialog.tsx` on all deletes & restores, and Item 6 printed-invoice dark-mode test)
 - [x] UI Upgrade Item 7: Business Logo on GST Invoice & Job Ticket (`settings.logo_data_url` + idempotent `pre-item7` backup, Admin-only `PUT`/`DELETE /api/settings/logo` with PNG/JPG header-byte & 300 KB checks, redacted `'logo'` audit logging with `username` & SSE Live Activity Log, `AdminSettingsPage.tsx` upload/preview/remove UI, `PrintableJobDocuments.tsx` top-left 25 mm max logo with `onError` fallback & dark-mode print safety, and automated tests)
+- [x] UI Upgrade Item 8b: Vendor Payment Alerts (`settings` 5 integer threshold columns + idempotent `pre-item8b` backup, Admin-only validation & independent settings-group saving + `trg_settings_au` audit logging, plain-language threshold controls in `AdminSettingsPage.tsx`, shared `vendorAlerts.ts` helper, `PurchasesPage.tsx` days/Due soon/Overdue/180-day GST credit risk badges & filter, `DashboardPage.tsx` clickable due-soon/overdue cards, Vendor Payables Ageing `Overdue Bills` column + Excel export in `reports.ts`/`ReportsPage.tsx`/`reportExport.ts`, and automated tests)
+- [x] UI Upgrade Item 8: Daily Expense Tracking & Recurring Expenses (`expense_categories`, `expense_templates`, `expenses` + idempotent `pre-item8` backup & triggers, 11 new endpoints with pre-GST `Amount` & validation, `ExpensesPage.tsx` fast entry + Due this month + recurring templates + category P&L/hide controls, `DashboardPage.tsx` expense & recurring cards, `ReportsPage.tsx` Monthly Expenses by Category report + Operating Expenses & Net Profit in Monthly P&L + GST Summary note, `.xlsx`/CSV exports, and automated tests)
+- [x] UI Upgrade Item 9: Inventory / Stock Tracking (`stock_types`, `stock_units`, `stock_items`, `stock_movements` + idempotent `pre-item9` backup & triggers, 14 endpoints with computed stock, negative-stock block, Admin-only reorder level, and no hard deletes, `StockPage.tsx` + movement ledger + `"Linked bill deleted"` handling + `"Set reorder level"` badge + types/units manager, `DashboardPage.tsx` Low stock & no-reorder-level card, `ReportsPage.tsx` Stock Summary report + Excel/CSV exports, and automated tests)
 
 ## In Progress
 - [ ] User's master Excel workbook import (waiting for `.xlsx` file to be placed in `./import/`)
 
 ## Pending
-- [ ] UI Upgrade Item 7 complete; awaiting user verification (after app restart) before Item 8
+- [ ] UI Upgrade Item 9 complete; awaiting user verification (after app restart) before Item 10
 - [ ] Initialize Git repository (`git init` + initial commit) once Git is installed on the PC
 
 ## Known Bugs / Notes

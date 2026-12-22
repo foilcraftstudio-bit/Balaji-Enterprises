@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import {
   Activity,
   BarChart3,
+  Boxes,
   Briefcase,
   CheckSquare,
   CreditCard,
@@ -13,6 +14,7 @@ import {
   Moon,
   Plus,
   Printer,
+  Receipt,
   Settings,
   ShoppingBag,
   Store,
@@ -30,6 +32,7 @@ import { AdminSettingsPage } from './pages/AdminSettingsPage.tsx';
 import { Customer360Page } from './pages/Customer360Page.tsx';
 import { CustomersPage } from './pages/CustomersPage.tsx';
 import { DashboardPage } from './pages/DashboardPage.tsx';
+import { ExpensesPage } from './pages/ExpensesPage.tsx';
 import { FollowUpsPage } from './pages/FollowUpsPage.tsx';
 import { ImportPage } from './pages/ImportPage.tsx';
 import { JobDetailPage } from './pages/JobDetailPage.tsx';
@@ -38,11 +41,14 @@ import { LoginPage } from './pages/LoginPage.tsx';
 import { PurchasesPage } from './pages/PurchasesPage.tsx';
 import { ReceiptsPage } from './pages/ReceiptsPage.tsx';
 import { ReportsPage } from './pages/ReportsPage.tsx';
+import { StockPage } from './pages/StockPage.tsx';
 import { TrashPage } from './pages/TrashPage.tsx';
 import { VendorPaymentsPage } from './pages/VendorPaymentsPage.tsx';
 import { VendorsPage } from './pages/VendorsPage.tsx';
 import type { AuthUser, PageKey } from './types.ts';
 import { apiFetch } from './utils/api.ts';
+import type { StockStatusFilter } from './utils/stock.ts';
+import type { PurchaseAlertFilter } from './utils/vendorAlerts.ts';
 
 interface NavItem {
   id: PageKey;
@@ -60,6 +66,8 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'vendors', label: 'Vendors', icon: Store },
   { id: 'purchases', label: 'Purchases', icon: ShoppingBag },
   { id: 'vendor-payments', label: 'Vendor Payments', icon: CreditCard },
+  { id: 'expenses', label: 'Expenses', icon: Receipt },
+  { id: 'stock', label: 'Stock', icon: Boxes },
   { id: 'reports', label: 'Reports', icon: BarChart3, adminOnly: true },
   { id: 'activity', label: 'Live Activity Log', icon: Activity },
   { id: 'trash', label: 'Trash & Restore', icon: Trash2, adminOnly: true },
@@ -108,6 +116,14 @@ export default function App() {
   const [selectedCustomerId, setSelectedCustomerId] = useState<number | null>(initialRoute.customerId);
   const [selectedJobId, setSelectedJobId] = useState<number | null>(initialRoute.jobId);
   const [selectedVendorId, setSelectedVendorId] = useState<number | null>(initialRoute.vendorId);
+  const [purchasesAlertState, setPurchasesAlertState] = useState<{ filter: PurchaseAlertFilter; nonce: number }>({
+    filter: 'all',
+    nonce: 0,
+  });
+  const [stockStatusState, setStockStatusState] = useState<{ status: StockStatusFilter; nonce: number }>({
+    status: 'all',
+    nonce: 0,
+  });
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   const [quickJobOpen, setQuickJobOpen] = useState(false);
@@ -144,9 +160,33 @@ export default function App() {
     setSelectedCustomerId(null);
     setSelectedJobId(null);
     setSelectedVendorId(null);
+    setPurchasesAlertState((prev) => ({ filter: 'all', nonce: prev.nonce + 1 }));
+    setStockStatusState((prev) => ({ status: 'all', nonce: prev.nonce + 1 }));
     setPageState(next);
     if (typeof window !== 'undefined' && window.location.hash !== `#${next}`) {
       window.location.hash = next;
+    }
+  };
+
+  const openStockWithStatus = (status: StockStatusFilter) => {
+    setSelectedCustomerId(null);
+    setSelectedJobId(null);
+    setSelectedVendorId(null);
+    setStockStatusState((prev) => ({ status, nonce: prev.nonce + 1 }));
+    setPageState('stock');
+    if (typeof window !== 'undefined' && window.location.hash !== '#stock') {
+      window.location.hash = 'stock';
+    }
+  };
+
+  const openPurchasesWithAlert = (filter: PurchaseAlertFilter) => {
+    setSelectedCustomerId(null);
+    setSelectedJobId(null);
+    setSelectedVendorId(null);
+    setPurchasesAlertState((prev) => ({ filter, nonce: prev.nonce + 1 }));
+    setPageState('purchases');
+    if (typeof window !== 'undefined' && window.location.hash !== '#purchases') {
+      window.location.hash = 'purchases';
     }
   };
 
@@ -370,7 +410,14 @@ export default function App() {
         </header>
 
         <main className="p-4 sm:p-6 flex-1 print:p-0">
-          {activePage === 'dashboard' && <DashboardPage key={`dash-${refreshTick}`} onNavigate={navigateTo} />}
+          {activePage === 'dashboard' && (
+            <DashboardPage
+              key={`dash-${refreshTick}`}
+              onNavigate={navigateTo}
+              onOpenPurchasesAlert={openPurchasesWithAlert}
+              onOpenStockStatus={openStockWithStatus}
+            />
+          )}
           {activePage === 'customers' && selectedCustomerId ? (
             <Customer360Page
               customerId={selectedCustomerId}
@@ -423,8 +470,31 @@ export default function App() {
               refreshTick={refreshTick}
             />
           )}
-          {activePage === 'purchases' && <PurchasesPage role={user.role} onOpenHistory={openHistory} />}
+          {activePage === 'purchases' && (
+            <PurchasesPage
+              role={user.role}
+              onOpenHistory={openHistory}
+              initialAlertState={purchasesAlertState}
+            />
+          )}
           {activePage === 'vendor-payments' && <VendorPaymentsPage role={user.role} onOpenHistory={openHistory} />}
+          {activePage === 'expenses' && (
+            <ExpensesPage
+              role={user.role}
+              refreshTick={refreshTick}
+              onOpenHistory={openHistory}
+              onDataChanged={() => setRefreshTick((n) => n + 1)}
+            />
+          )}
+          {activePage === 'stock' && (
+            <StockPage
+              role={user.role}
+              refreshTick={refreshTick}
+              initialStatusState={stockStatusState}
+              onOpenHistory={openHistory}
+              onDataChanged={() => setRefreshTick((n) => n + 1)}
+            />
+          )}
           {activePage === 'follow-ups' && <FollowUpsPage key={`fu-${refreshTick}`} role={user.role} onOpenHistory={openHistory} />}
           {activePage === 'reports' && user.role === 'Admin' && (
             <ReportsPage

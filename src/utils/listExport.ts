@@ -1,7 +1,9 @@
 import ExcelJS from 'exceljs';
-import type { JobOrder, Purchase } from '../types.ts';
+import type { Expense, ExpenseCategory, JobOrder, Purchase, StockItem, StockType, StockUnit } from '../types.ts';
+import { computeExpensesTotals, resolveExpenseCategoryName } from './expenses.ts';
 import { formatDDMMYYYY, formatINR, todayISO } from './format.ts';
 import { computeJobsTotals, computePurchasesTotals, getPurchaseUnpaidBalance } from './listFilters.ts';
+import { evaluateStockItemStatus, resolveStockTypeName, resolveStockUnitName } from './stock.ts';
 
 const INR_NUM_FMT = '₹#,##,##0.00;-₹#,##,##0.00;₹0.00';
 
@@ -361,5 +363,283 @@ export async function exportFilteredPurchasesExcel(purchases: Purchase[]) {
       type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
     }),
     `purchases_filtered_${formatDDMMYYYY(todayISO())}.xlsx`
+  );
+}
+
+export function buildFilteredExpensesCsv(
+  expenses: Expense[],
+  categories?: ExpenseCategory[]
+): string {
+  const catMap = categories ? new Map<number, ExpenseCategory>(categories.map((c) => [c.id, c])) : undefined;
+  const headers = [
+    'Date',
+    'Category',
+    'Paid To',
+    'Mode',
+    'Amount (Before GST)',
+    'GST Amount',
+    'Total',
+    'Recurring Template',
+    'Notes',
+  ];
+
+  const rows = expenses.map((e) => [
+    formatDDMMYYYY(e.expense_date),
+    resolveExpenseCategoryName(e, catMap),
+    e.paid_to || '',
+    e.payment_mode,
+    formatINR(e.amount),
+    formatINR(e.gst_amount),
+    formatINR(e.total),
+    e.template_name || '',
+    e.notes || '',
+  ]);
+
+  const lines = [
+    headers.map(csvEscape).join(','),
+    ...rows.map((r) => r.map(csvEscape).join(',')),
+  ];
+  return '\uFEFF' + lines.join('\r\n');
+}
+
+export async function buildFilteredExpensesWorkbook(
+  expenses: Expense[],
+  categories?: ExpenseCategory[]
+): Promise<Uint8Array> {
+  const catMap = categories ? new Map<number, ExpenseCategory>(categories.map((c) => [c.id, c])) : undefined;
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'Murugan Enterprise CRM';
+  const ws = wb.addWorksheet('Filtered Expenses');
+
+  ws.columns = [
+    { width: 14 },
+    { width: 28 },
+    { width: 24 },
+    { width: 12 },
+    { width: 18 },
+    { width: 16 },
+    { width: 18 },
+    { width: 22 },
+    { width: 28 },
+  ];
+
+  const header = ws.addRow([
+    'Date',
+    'Category',
+    'Paid To',
+    'Mode',
+    'Amount (Before GST)',
+    'GST Amount',
+    'Total',
+    'Recurring Template',
+    'Notes',
+  ]);
+  header.font = { bold: true };
+  header.eachCell((cell) => {
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+  });
+
+  for (const e of expenses) {
+    const row = ws.addRow([
+      formatDDMMYYYY(e.expense_date),
+      resolveExpenseCategoryName(e, catMap),
+      e.paid_to || '',
+      e.payment_mode,
+      Number(e.amount) || 0,
+      Number(e.gst_amount) || 0,
+      Number(e.total) || 0,
+      e.template_name || '',
+      e.notes || '',
+    ]);
+    for (const idx of [5, 6, 7]) {
+      row.getCell(idx).numFmt = INR_NUM_FMT;
+    }
+  }
+
+  const totals = computeExpensesTotals(expenses, categories);
+  const totalRow = ws.addRow([
+    `Total (${totals.count} entries)`,
+    '',
+    '',
+    '',
+    totals.amountBeforeGst,
+    totals.gstAmount,
+    totals.grandTotal,
+    '',
+    '',
+  ]);
+  totalRow.font = { bold: true };
+  for (const idx of [5, 6, 7]) {
+    totalRow.getCell(idx).numFmt = INR_NUM_FMT;
+  }
+
+  const raw = await wb.xlsx.writeBuffer();
+  return new Uint8Array(raw as ArrayBuffer);
+}
+
+export function exportFilteredExpensesCsv(
+  expenses: Expense[],
+  categories?: ExpenseCategory[]
+) {
+  const csv = buildFilteredExpensesCsv(expenses, categories);
+  triggerDownload(
+    new Blob([csv], { type: 'text/csv;charset=utf-8;' }),
+    `expenses_filtered_${formatDDMMYYYY(todayISO())}.csv`
+  );
+}
+
+export async function exportFilteredExpensesExcel(
+  expenses: Expense[],
+  categories?: ExpenseCategory[]
+) {
+  const bytes = await buildFilteredExpensesWorkbook(expenses, categories);
+  triggerDownload(
+    new Blob([new Uint8Array(bytes)], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    }),
+    `expenses_filtered_${formatDDMMYYYY(todayISO())}.xlsx`
+  );
+}
+
+export function buildStockListCsv(
+  items: StockItem[],
+  types?: StockType[],
+  units?: StockUnit[]
+): string {
+  const typeMap = types ? new Map<number, StockType>(types.map((t) => [t.id, t])) : undefined;
+  const unitMap = units ? new Map<number, StockUnit>(units.map((u) => [u.id, u])) : undefined;
+
+  const headers = [
+    'Item Name',
+    'Type',
+    'Unit',
+    'Current Stock',
+    'Reorder Level',
+    'Status',
+    'Foil Colour',
+    'Foil Width (mm)',
+    'Roll Length (m)',
+    'Location',
+    'Notes',
+  ];
+
+  const rows = items.map((item) => {
+    const ev = evaluateStockItemStatus(item);
+    const statusText =
+      ev.status === 'out_of_stock'
+        ? 'Out of stock'
+        : ev.status === 'low_stock'
+          ? 'Low stock'
+          : 'OK';
+    const fullStatus = ev.needsReorderLevel ? `${statusText} (Set reorder level)` : statusText;
+    return [
+      item.name,
+      resolveStockTypeName(item, typeMap),
+      resolveStockUnitName(item, unitMap),
+      ev.currentStock,
+      ev.reorderLevel,
+      fullStatus,
+      item.foil_colour || '',
+      item.foil_width_mm ?? '',
+      item.foil_roll_length_m ?? '',
+      item.location || '',
+      item.notes || '',
+    ];
+  });
+
+  const lines = [
+    headers.map(csvEscape).join(','),
+    ...rows.map((r) => r.map(csvEscape).join(',')),
+  ];
+  return '\uFEFF' + lines.join('\r\n');
+}
+
+export async function buildStockListWorkbook(
+  items: StockItem[],
+  types?: StockType[],
+  units?: StockUnit[]
+): Promise<Uint8Array> {
+  const typeMap = types ? new Map<number, StockType>(types.map((t) => [t.id, t])) : undefined;
+  const unitMap = units ? new Map<number, StockUnit>(units.map((u) => [u.id, u])) : undefined;
+
+  const wb = new ExcelJS.Workbook();
+  wb.creator = 'Murugan Enterprise CRM';
+  const ws = wb.addWorksheet('Stock List');
+
+  ws.columns = [
+    { width: 28 },
+    { width: 22 },
+    { width: 12 },
+    { width: 16 },
+    { width: 16 },
+    { width: 24 },
+    { width: 14 },
+    { width: 15 },
+    { width: 15 },
+    { width: 20 },
+    { width: 26 },
+  ];
+
+  const header = ws.addRow([
+    'Item Name',
+    'Type',
+    'Unit',
+    'Current Stock',
+    'Reorder Level',
+    'Status',
+    'Foil Colour',
+    'Foil Width (mm)',
+    'Roll Length (m)',
+    'Location',
+    'Notes',
+  ]);
+  header.font = { bold: true };
+  header.eachCell((cell) => {
+    cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+  });
+
+  for (const item of items) {
+    const ev = evaluateStockItemStatus(item);
+    const statusText =
+      ev.status === 'out_of_stock'
+        ? 'Out of stock'
+        : ev.status === 'low_stock'
+          ? 'Low stock'
+          : 'OK';
+    const fullStatus = ev.needsReorderLevel ? `${statusText} (Set reorder level)` : statusText;
+    ws.addRow([
+      item.name,
+      resolveStockTypeName(item, typeMap),
+      resolveStockUnitName(item, unitMap),
+      ev.currentStock,
+      ev.reorderLevel,
+      fullStatus,
+      item.foil_colour || '',
+      item.foil_width_mm ?? '',
+      item.foil_roll_length_m ?? '',
+      item.location || '',
+      item.notes || '',
+    ]);
+  }
+
+  const raw = await wb.xlsx.writeBuffer();
+  return new Uint8Array(raw as ArrayBuffer);
+}
+
+export function exportStockListCsv(items: StockItem[], types?: StockType[], units?: StockUnit[]) {
+  const csv = buildStockListCsv(items, types, units);
+  triggerDownload(
+    new Blob([csv], { type: 'text/csv;charset=utf-8;' }),
+    `stock_list_${formatDDMMYYYY(todayISO())}.csv`
+  );
+}
+
+export async function exportStockListExcel(items: StockItem[], types?: StockType[], units?: StockUnit[]) {
+  const bytes = await buildStockListWorkbook(items, types, units);
+  triggerDownload(
+    new Blob([new Uint8Array(bytes)], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    }),
+    `stock_list_${formatDDMMYYYY(todayISO())}.xlsx`
   );
 }

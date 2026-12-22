@@ -40,6 +40,13 @@ export const TABLE_LABELS: Record<string, string> = {
   vendors: 'Vendors',
   purchases: 'Purchases',
   vendor_payments: 'Vendor Payments',
+  expenses: 'Expenses',
+  expense_categories: 'Expense Categories',
+  expense_templates: 'Recurring Expense Templates',
+  stock_items: 'Stock Items',
+  stock_movements: 'Stock Movements',
+  stock_types: 'Stock Types',
+  stock_units: 'Stock Units',
   follow_ups: 'Follow-ups',
   audit_log: 'Audit Log',
 };

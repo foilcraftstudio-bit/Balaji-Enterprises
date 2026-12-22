@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import { Building2, Database, Download, Image as ImageIcon, Plus, Save, Shield, Trash2, Upload, UserCheck } from 'lucide-react';
+import { BellRing, Building2, Database, Download, Image as ImageIcon, Plus, Save, Shield, Trash2, Upload, UserCheck } from 'lucide-react';
 import { ConfirmDialog, useConfirmDialog } from '../components/ConfirmDialog.tsx';
 import { TableSkeleton } from '../components/Skeleton.tsx';
 import { useToast } from '../components/ToastProvider.tsx';
 import type { BusinessSettings } from '../types.ts';
 import { apiFetch } from '../utils/api.ts';
 import { INDIAN_STATES } from '../utils/format.ts';
+import { DEFAULT_VENDOR_ALERT_SETTINGS } from '../utils/vendorAlerts.ts';
 
 interface BackupFile {
   filename: string;
@@ -39,6 +40,15 @@ export function AdminSettingsPage() {
     invoice_terms: '',
   });
   const [savingSettings, setSavingSettings] = useState(false);
+  const [alertForm, setAlertForm] = useState({
+    gst_bill_due_soon_days: String(DEFAULT_VENDOR_ALERT_SETTINGS.gst_bill_due_soon_days),
+    gst_bill_overdue_days: String(DEFAULT_VENDOR_ALERT_SETTINGS.gst_bill_overdue_days),
+    non_gst_bill_due_soon_days: String(DEFAULT_VENDOR_ALERT_SETTINGS.non_gst_bill_due_soon_days),
+    non_gst_bill_overdue_days: String(DEFAULT_VENDOR_ALERT_SETTINGS.non_gst_bill_overdue_days),
+    gst_credit_risk_days: String(DEFAULT_VENDOR_ALERT_SETTINGS.gst_credit_risk_days),
+  });
+  const [savingAlerts, setSavingAlerts] = useState(false);
+  const [alertErr, setAlertErr] = useState('');
   const [logoDataUrl, setLogoDataUrl] = useState('');
   const [logoPreviewFailed, setLogoPreviewFailed] = useState(false);
   const [savingLogo, setSavingLogo] = useState(false);
@@ -77,6 +87,23 @@ export function AdminSettingsPage() {
           bank_details: s.bank_details || '',
           invoice_terms: s.invoice_terms || '',
         });
+        setAlertForm({
+          gst_bill_due_soon_days: String(
+            s.gst_bill_due_soon_days ?? DEFAULT_VENDOR_ALERT_SETTINGS.gst_bill_due_soon_days
+          ),
+          gst_bill_overdue_days: String(
+            s.gst_bill_overdue_days ?? DEFAULT_VENDOR_ALERT_SETTINGS.gst_bill_overdue_days
+          ),
+          non_gst_bill_due_soon_days: String(
+            s.non_gst_bill_due_soon_days ?? DEFAULT_VENDOR_ALERT_SETTINGS.non_gst_bill_due_soon_days
+          ),
+          non_gst_bill_overdue_days: String(
+            s.non_gst_bill_overdue_days ?? DEFAULT_VENDOR_ALERT_SETTINGS.non_gst_bill_overdue_days
+          ),
+          gst_credit_risk_days: String(
+            s.gst_credit_risk_days ?? DEFAULT_VENDOR_ALERT_SETTINGS.gst_credit_risk_days
+          ),
+        });
         setLogoDataUrl(s.logo_data_url || '');
         setLogoPreviewFailed(false);
       }
@@ -100,18 +127,136 @@ export function AdminSettingsPage() {
     setErr('');
     setMsg('');
     try {
-      await apiFetch('/api/settings', {
+      const updated = await apiFetch<BusinessSettings>('/api/settings', {
         method: 'PUT',
         body: JSON.stringify(settingsForm),
       });
+      setSettingsForm({
+        business_name: updated.business_name || 'Balaji Enterprises',
+        trade_name: updated.trade_name || '',
+        gstin: updated.gstin || '',
+        state_code: updated.state_code || '27',
+        address: updated.address || '',
+        phone: updated.phone || '',
+        email: updated.email || '',
+        default_hsn_sac: updated.default_hsn_sac || '',
+        bank_details: updated.bank_details || '',
+        invoice_terms: updated.invoice_terms || '',
+      });
       setMsg('Business & Invoice settings saved and recorded in the Audit Log.');
       showSuccess('Business & Invoice settings saved');
-      await load();
     } catch (e: any) {
       setErr(e.message);
       showError(`Failed to save settings: ${e.message}`);
     } finally {
       setSavingSettings(false);
+    }
+  };
+
+  const parseWholeDaysInput = (raw: string, label: string): { value?: number; error?: string } => {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      return { error: `${label} must be a whole number of at least 1.` };
+    }
+    const n = Number(trimmed);
+    if (!Number.isInteger(n) || n < 1) {
+      return { error: `${label} must be a whole number of at least 1.` };
+    }
+    return { value: n };
+  };
+
+  const handleSaveAlertSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAlertErr('');
+    setErr('');
+    setMsg('');
+
+    const gstDueSoon = parseWholeDaysInput(alertForm.gst_bill_due_soon_days, 'GST bill due-soon days');
+    if (gstDueSoon.error || gstDueSoon.value === undefined) {
+      setAlertErr(gstDueSoon.error!);
+      showError(gstDueSoon.error!);
+      return;
+    }
+    const gstOverdue = parseWholeDaysInput(alertForm.gst_bill_overdue_days, 'GST bill overdue days');
+    if (gstOverdue.error || gstOverdue.value === undefined) {
+      setAlertErr(gstOverdue.error!);
+      showError(gstOverdue.error!);
+      return;
+    }
+    const nonGstDueSoon = parseWholeDaysInput(
+      alertForm.non_gst_bill_due_soon_days,
+      'Non-GST bill due-soon days'
+    );
+    if (nonGstDueSoon.error || nonGstDueSoon.value === undefined) {
+      setAlertErr(nonGstDueSoon.error!);
+      showError(nonGstDueSoon.error!);
+      return;
+    }
+    const nonGstOverdue = parseWholeDaysInput(
+      alertForm.non_gst_bill_overdue_days,
+      'Non-GST bill overdue days'
+    );
+    if (nonGstOverdue.error || nonGstOverdue.value === undefined) {
+      setAlertErr(nonGstOverdue.error!);
+      showError(nonGstOverdue.error!);
+      return;
+    }
+    const gstCreditRisk = parseWholeDaysInput(
+      alertForm.gst_credit_risk_days,
+      'GST credit at risk days'
+    );
+    if (gstCreditRisk.error || gstCreditRisk.value === undefined) {
+      setAlertErr(gstCreditRisk.error!);
+      showError(gstCreditRisk.error!);
+      return;
+    }
+
+    if (gstDueSoon.value >= gstOverdue.value) {
+      const m = 'GST bill due-soon days must be smaller than GST bill overdue days.';
+      setAlertErr(m);
+      showError(m);
+      return;
+    }
+    if (nonGstDueSoon.value >= nonGstOverdue.value) {
+      const m = 'Non-GST bill due-soon days must be smaller than non-GST bill overdue days.';
+      setAlertErr(m);
+      showError(m);
+      return;
+    }
+    if (gstCreditRisk.value > 179) {
+      const m = 'GST credit at risk days must be no more than 179 days.';
+      setAlertErr(m);
+      showError(m);
+      return;
+    }
+
+    setSavingAlerts(true);
+    try {
+      const updated = await apiFetch<BusinessSettings>('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          gst_bill_due_soon_days: gstDueSoon.value,
+          gst_bill_overdue_days: gstOverdue.value,
+          non_gst_bill_due_soon_days: nonGstDueSoon.value,
+          non_gst_bill_overdue_days: nonGstOverdue.value,
+          gst_credit_risk_days: gstCreditRisk.value,
+        }),
+      });
+      setAlertForm({
+        gst_bill_due_soon_days: String(updated.gst_bill_due_soon_days ?? gstDueSoon.value),
+        gst_bill_overdue_days: String(updated.gst_bill_overdue_days ?? gstOverdue.value),
+        non_gst_bill_due_soon_days: String(updated.non_gst_bill_due_soon_days ?? nonGstDueSoon.value),
+        non_gst_bill_overdue_days: String(updated.non_gst_bill_overdue_days ?? nonGstOverdue.value),
+        gst_credit_risk_days: String(updated.gst_credit_risk_days ?? gstCreditRisk.value),
+      });
+      setMsg('Vendor payment alert day rules saved and recorded in the Audit Log.');
+      showSuccess('Vendor payment alert rules saved');
+    } catch (saveErr: any) {
+      const m = saveErr?.message || 'Failed to save alert rules';
+      setAlertErr(m);
+      showError(`Failed to save alert rules: ${m}`);
+    } finally {
+      setSavingAlerts(false);
     }
   };
 
@@ -454,6 +599,87 @@ export function AdminSettingsPage() {
             >
               <Save className="w-3.5 h-3.5" />
               {savingSettings ? 'Saving...' : 'Save Business & Invoice Settings'}
+            </button>
+          </div>
+        </form>
+      </div>
+
+      {/* Vendor Payment Alert Day Rules */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4">
+        <div className="flex items-center gap-2.5">
+          <BellRing className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0" />
+          <div>
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Vendor Payment Alert Rules (Days from Bill Date)</h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Controls amber &ldquo;Due soon&rdquo;, red &ldquo;Overdue&rdquo;, and 180-day GST credit warning badges on unpaid or part-paid vendor bills. Saved independently from business details and logo.
+            </p>
+          </div>
+        </div>
+
+        {alertErr && (
+          <div className="p-3 bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-800 rounded-lg text-xs text-red-700 dark:text-red-200">
+            {alertErr}
+          </div>
+        )}
+
+        <form noValidate onSubmit={handleSaveAlertSettings} className="space-y-3 text-sm">
+          {[
+            {
+              key: 'gst_bill_due_soon_days' as const,
+              label: 'GST Bill Due Soon (days)',
+              ruleText: 'GST bills (GST > ₹0) turn amber ("Due soon") after this many days.',
+            },
+            {
+              key: 'gst_bill_overdue_days' as const,
+              label: 'GST Bill Overdue (days)',
+              ruleText: 'GST bills (GST > ₹0) turn red ("Overdue") after this many days. Must be larger than GST due-soon days.',
+            },
+            {
+              key: 'non_gst_bill_due_soon_days' as const,
+              label: 'Non-GST Bill Due Soon (days)',
+              ruleText: 'Non-GST bills (GST = ₹0) turn amber ("Due soon") after this many days.',
+            },
+            {
+              key: 'non_gst_bill_overdue_days' as const,
+              label: 'Non-GST Bill Overdue (days)',
+              ruleText: 'Non-GST bills (GST = ₹0) turn red ("Overdue") after this many days. Must be larger than non-GST due-soon days.',
+            },
+            {
+              key: 'gst_credit_risk_days' as const,
+              label: 'GST Credit at Risk (days)',
+              ruleText: 'Unpaid GST bills at or above this many days (max 179) show the red "GST credit at risk (180-day rule)" badge.',
+            },
+          ].map((item) => (
+            <div
+              key={item.key}
+              className="grid grid-cols-1 sm:grid-cols-[200px_110px_1fr] gap-2 sm:gap-3 items-center p-2.5 rounded-lg border border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40"
+            >
+              <label htmlFor={`alert-${item.key}`} className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                {item.label}
+              </label>
+              <input
+                id={`alert-${item.key}`}
+                type="number"
+                min={1}
+                step={1}
+                value={alertForm[item.key]}
+                onChange={(e) => setAlertForm({ ...alertForm, [item.key]: e.target.value })}
+                className={`${inputCls} font-mono text-right`}
+              />
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-snug">
+                {item.ruleText}
+              </p>
+            </div>
+          ))}
+
+          <div className="flex justify-end pt-2 border-t border-slate-200 dark:border-slate-700">
+            <button
+              type="submit"
+              disabled={savingAlerts}
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-medium text-white bg-indigo-700 rounded-lg hover:bg-indigo-800 disabled:opacity-60"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {savingAlerts ? 'Saving...' : 'Save Vendor Alert Rules'}
             </button>
           </div>
         </form>

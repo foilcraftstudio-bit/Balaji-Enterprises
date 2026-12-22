@@ -2,6 +2,40 @@
 
 All notable changes for **Murugan Enterprise CRM** are recorded here.
 
+## [1.9.0] - 2026-12-22
+
+### Added
+- **Item 9 — Inventory (Stock) Tracking**:
+  - Added 4 new tables (`stock_types`, `stock_units`, `stock_items`, `stock_movements`) with full audit triggers in `server/db.ts`, seeded 7 starter types (including `Foil` with colour/width/length fields) and 10 starter units (`Piece` and `Item` available for all types), and added an idempotent `pre-item9` migration creating `crm-pre-item9-YYYY-MM-DD.db` before adding tables on existing databases.
+  - Added 14 new endpoints in `server/routes/core.ts` (`/api/stock-types`, `/api/stock-units`, `/api/stock-items`, `/api/stock-movements`) computing `current_stock` strictly from active movement history (no stored stock column), restricting `reorder_level` creation/edits and type/unit management and delete/restore to Admin, enforcing trimmed case-insensitive active item name uniqueness, blocking stock outs/edits/deletes that would make stock negative, rejecting no-change adjustments, and never hard-deleting types, units, or items.
+  - Built **Stock** page (`src/pages/StockPage.tsx`, added to left sidebar in `src/App.tsx`, logic in `src/utils/stock.ts`) with Stock In (Purchase / Expense / Opening stock, quantity-only), Stock Out (reason + optional Job link), Physical Count Adjustment, item movement history ledger with running balance, `"Linked bill deleted"` badge when a linked Purchase or Expense was soft-deleted, grey `"Set reorder level"` badge on items with `reorder_level = 0`, type/status/search filters, Admin **Types & Units** manager, and Admin CSV/Excel exports (`src/utils/listExport.ts`).
+  - Added **Low stock items** & **Items without a reorder level** clickable card on `src/pages/DashboardPage.tsx` and the **Stock Summary Report** (Opening, In, Out, Adjustments, Closing per date range) with Admin Excel export in `src/pages/ReportsPage.tsx` and `src/utils/reportExport.ts`.
+  - Added Item 9 automated tests in `tests/crm.test.ts` verifying stock in/out/adjustment, negative stock blocking, no-change adjustment rejection, deleted linked bill preservation, `reorder_level = 0` alert handling, hidden types & renamed items, exports, settings isolation, and idempotent `pre-item9` migration.
+
+## [1.8.0] - 2026-12-22
+
+### Added
+- **Item 8 — Daily Expense Tracking & Recurring Expenses**:
+  - Added 3 new tables (`expense_categories`, `expense_templates`, `expenses`) with full `INSERT`/`UPDATE`/`DELETE`/`RESTORE` triggers in `server/db.ts`, seeded 14 starter categories (all `include_in_pnl = 1` by default), and added an idempotent `pre-item8` migration creating `crm-pre-item8-YYYY-MM-DD.db` before adding tables on existing databases.
+  - Added 11 new endpoints in `server/routes/core.ts` (`/api/expense-categories`, `/api/expense-templates`, `/api/expenses`) enforcing Staff vs Admin permissions, pre-GST `Amount` (`total = amount + gst_amount`), `amount > 0`, `gst_amount >= 0`, `payment_mode` validation, soft delete + Admin Trash restore, and no hard deletion on categories.
+  - Built **Expenses** page (`src/pages/ExpensesPage.tsx`, added to left sidebar in `src/App.tsx`) with fast entry form, optional `"GST amount (only if you hold a valid GST bill)"`, category-specific guidance notes (Foil Rolls, Salary and Wages, General), **"Due this month"** recurring box with **"Record now"** pre-fill (clamping due day `29/30/31` to the last day of shorter months and marking done on either template save or manual entry in the same category/month), filters (`Today`, `This month`, `Last month`, `This financial year`, `All time`, Category, Payment Mode), Totals bar with per-category subtotals, Admin-only filtered CSV/Excel exports (`src/utils/listExport.ts`), and Admin tabs for **Recurring Templates** and **Categories** (including `"Include in P&L"` explanation).
+  - Updated **Reports** (`src/utils/reports.ts`, `src/pages/ReportsPage.tsx`, `src/utils/reportExport.ts`): added **Monthly Expenses by Category** report with `.xlsx` export, added **Operating Expenses** and **Net Profit = Gross Profit − Operating Expenses** to **Monthly P&L** and its `.xlsx` export (excluding categories with `include_in_pnl = 0` and soft-deleted expenses), and added `"GST recorded on Expenses is not included in this summary."` note to **GST Summary**.
+  - Updated **Dashboard** (`src/pages/DashboardPage.tsx`, `src/utils/expenses.ts`) with **This month's expenses** and **Recurring due this month** cards alongside the Item 8b vendor alert cards in a responsive 4-card grid.
+  - Added automated Item 8 tests in `tests/crm.test.ts` verifying all validations, shorter-month `29/30/31` due days, hidden/renamed categories, P&L-excluded categories, soft-delete exclusion, settings isolation, and idempotent `pre-item8` migration.
+
+## [1.8.0-b] - 2026-12-22
+
+### Added
+- **Item 8b — Vendor Payment Alerts**:
+  - Added 5 integer alert threshold columns to `settings` in `server/db.ts` (`gst_bill_due_soon_days` default `20`, `gst_bill_overdue_days` default `30`, `non_gst_bill_due_soon_days` default `150`, `non_gst_bill_overdue_days` default `180`, `gst_credit_risk_days` default `150`), added them to `settings.trackedColumns` in `TRACKED_TABLES` for per-field `trg_settings_au` audit logging, and added an idempotent `pre-item8b` migration (`crm-pre-item8b-YYYY-MM-DD.db` backup preserved across pruning).
+  - Updated Admin-only `PUT /api/settings` in `server/routes/core.ts` to validate whole numbers `>= 1`, enforce `due_soon < overdue` for both GST and non-GST bills and `gst_credit_risk_days <= 179`, and preserve omitted groups so saving business details, logo, or alert days never resets the others.
+  - Added shared read-only helper `src/utils/vendorAlerts.ts` (`evaluatePurchaseAlert`, `summarizeVendorAlerts`, `resolveVendorAlertSettings`) treating `gst_amount > 0` as GST bills, `gst_amount === 0` as non-GST bills, using remaining balance (`total - paid_against_bill`) for part-paid bills, and never alerting on fully paid or soft-deleted bills.
+  - Added **Vendor Payment Alert Rules** editor in `src/pages/AdminSettingsPage.tsx` with plain-language rules beside every threshold and inline/toast validation errors.
+  - Added bill-age days, amber **Due soon** / red **Overdue** badges, red **GST credit at risk (180-day rule)** badge, part-paid balance indicator, and **Due soon / Overdue / All** filter in `src/pages/PurchasesPage.tsx` and `src/utils/listFilters.ts`.
+  - Added clickable **Vendor bills due soon** and **Vendor bills overdue** cards (count + remaining balance) on `src/pages/DashboardPage.tsx` routing to pre-filtered `PurchasesPage` via `src/App.tsx`.
+  - Added **Overdue Bills** column (per vendor + total row) to Vendor Payables Ageing in `src/utils/reports.ts`, `src/pages/ReportsPage.tsx`, and the Excel workbook in `src/utils/reportExport.ts`.
+  - Added Item 8b automated test suite in `tests/crm.test.ts` verifying the 19/21/31/149/151/181/paid/soft-deleted dataset, independent saving & validation of all 3 settings groups, `audit_log` entries, Payables Ageing overdue counts + `.xlsx` export, and idempotent `pre-item8b` migration.
+
 ## [1.7.0] - 2026-12-21
 
 ### Added

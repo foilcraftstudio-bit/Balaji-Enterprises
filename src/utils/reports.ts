@@ -1,5 +1,7 @@
-import type { BusinessSettings, Customer, JobOrder, Purchase, Vendor } from '../types.ts';
+import type { BusinessSettings, Customer, Expense, ExpenseCategory, JobOrder, Purchase, Vendor } from '../types.ts';
+import { resolveExpenseCategoryName } from './expenses.ts';
 import { formatMonthLabel, isValidIndianStateCode } from './format.ts';
+import { evaluatePurchaseAlert } from './vendorAlerts.ts';
 
 const round2 = (n: number): number => Math.round((n + Number.EPSILON) * 100) / 100;
 
@@ -10,9 +12,12 @@ export interface PnLMonthRow {
   label: string;
   jobCount: number;
   purchaseCount: number;
+  expenseCount: number;
   salesBeforeGst: number;
   purchasesBeforeGst: number;
   grossProfit: number;
+  operatingExpenses: number;
+  netProfit: number;
 }
 
 export interface MonthlyPnLReport {
@@ -23,8 +28,34 @@ export interface MonthlyPnLReport {
   totalSalesBeforeGst: number;
   totalPurchasesBeforeGst: number;
   totalGrossProfit: number;
+  totalOperatingExpenses: number;
+  totalNetProfit: number;
   totalJobs: number;
   totalPurchases: number;
+  totalExpenses: number;
+  hasData: boolean;
+}
+
+export interface MonthlyExpenseCategoryRow {
+  categoryId: number;
+  categoryName: string;
+  includeInPnl: boolean;
+  isHidden: boolean;
+  entryCount: number;
+  amountBeforeGst: number;
+  gstAmount: number;
+  total: number;
+}
+
+export interface MonthlyExpensesByCategoryReport {
+  month: string; // YYYY-MM
+  monthLabel: string;
+  rows: MonthlyExpenseCategoryRow[];
+  totalEntries: number;
+  totalAmountBeforeGst: number;
+  totalGstAmount: number;
+  totalPaid: number;
+  pnlIncludedTotal: number;
   hasData: boolean;
 }
 
@@ -63,6 +94,7 @@ export interface VendorAgeingRow extends AgeingBuckets {
   vendorId: number;
   vendorName: string;
   unpaidBillCount: number;
+  overdueBillCount: number;
 }
 
 export interface AgeingReport<T> {
@@ -141,7 +173,8 @@ export function getAvailablePeriods(
   purchases: Purchase[],
   customers: Customer[],
   vendors: Vendor[],
-  referenceIsoDate: string
+  referenceIsoDate: string,
+  expenses: Expense[] = []
 ): { months: string[]; financialYears: string[] } {
   const activeCustomerIds = new Set(customers.map((c) => c.id));
   const activeVendorIds = new Set(vendors.map((v) => v.id));
@@ -175,6 +208,16 @@ export function getAvailablePeriods(
     }
   }
 
+  for (const e of expenses) {
+    if ((e as any).deleted_at) continue;
+    const ym = String(e.expense_date || '').slice(0, 7);
+    if (/^\d{4}-\d{2}$/.test(ym)) {
+      monthSet.add(ym);
+      const fy = getFinancialYearForDate(e.expense_date);
+      if (fy) fySet.add(fy);
+    }
+  }
+
   return {
     months: Array.from(monthSet).sort().reverse(),
     financialYears: Array.from(fySet).sort().reverse(),
@@ -186,12 +229,17 @@ export function computeMonthlyPnL(params: {
   purchases: Purchase[];
   customers?: Customer[];
   vendors?: Vendor[];
+  expenses?: Expense[];
+  expenseCategories?: ExpenseCategory[];
   mode: PnLPeriodMode;
   periodKey: string;
 }): MonthlyPnLReport {
-  const { jobs, purchases, customers, vendors, mode, periodKey } = params;
+  const { jobs, purchases, customers, vendors, expenses = [], expenseCategories, mode, periodKey } = params;
   const activeCustomerIds = customers ? new Set(customers.map((c) => c.id)) : null;
   const activeVendorIds = vendors ? new Set(vendors.map((v) => v.id)) : null;
+  const catMap = expenseCategories
+    ? new Map<number, ExpenseCategory>(expenseCategories.map((c) => [c.id, c]))
+    : null;
 
   const targetMonths = mode === 'fy' ? getMonthsInFinancialYear(periodKey) : [periodKey];
   const monthMap = new Map<string, PnLMonthRow>();
@@ -202,9 +250,12 @@ export function computeMonthlyPnL(params: {
       label: formatMonthLabel(ym),
       jobCount: 0,
       purchaseCount: 0,
+      expenseCount: 0,
       salesBeforeGst: 0,
       purchasesBeforeGst: 0,
       grossProfit: 0,
+      operatingExpenses: 0,
+      netProfit: 0,
     });
   }
 
@@ -227,22 +278,40 @@ export function computeMonthlyPnL(params: {
     bucket.purchasesBeforeGst = round2(bucket.purchasesBeforeGst + (Number(p.amount) || 0));
   }
 
+  for (const e of expenses) {
+    if ((e as any).deleted_at) continue;
+    const cat = catMap?.get(e.category_id);
+    const includeInPnl = cat ? Boolean(cat.include_in_pnl) : e.category_include_in_pnl !== 0;
+    if (!includeInPnl) continue;
+    const ym = String(e.expense_date || '').slice(0, 7);
+    const bucket = monthMap.get(ym);
+    if (!bucket) continue;
+    bucket.expenseCount += 1;
+    bucket.operatingExpenses = round2(bucket.operatingExpenses + (Number(e.amount) || 0));
+  }
+
   const rows: PnLMonthRow[] = [];
   let totalSalesBeforeGst = 0;
   let totalPurchasesBeforeGst = 0;
+  let totalOperatingExpenses = 0;
   let totalJobs = 0;
   let totalPurchases = 0;
+  let totalExpenses = 0;
 
   for (const row of monthMap.values()) {
     row.grossProfit = round2(row.salesBeforeGst - row.purchasesBeforeGst);
+    row.netProfit = round2(row.grossProfit - row.operatingExpenses);
     rows.push(row);
     totalSalesBeforeGst = round2(totalSalesBeforeGst + row.salesBeforeGst);
     totalPurchasesBeforeGst = round2(totalPurchasesBeforeGst + row.purchasesBeforeGst);
+    totalOperatingExpenses = round2(totalOperatingExpenses + row.operatingExpenses);
     totalJobs += row.jobCount;
     totalPurchases += row.purchaseCount;
+    totalExpenses += row.expenseCount;
   }
 
   const totalGrossProfit = round2(totalSalesBeforeGst - totalPurchasesBeforeGst);
+  const totalNetProfit = round2(totalGrossProfit - totalOperatingExpenses);
   const periodLabel = mode === 'fy' ? formatFinancialYearLabel(periodKey) : formatMonthLabel(periodKey);
 
   return {
@@ -253,9 +322,86 @@ export function computeMonthlyPnL(params: {
     totalSalesBeforeGst,
     totalPurchasesBeforeGst,
     totalGrossProfit,
+    totalOperatingExpenses,
+    totalNetProfit,
     totalJobs,
     totalPurchases,
-    hasData: totalJobs > 0 || totalPurchases > 0,
+    totalExpenses,
+    hasData: totalJobs > 0 || totalPurchases > 0 || totalExpenses > 0,
+  };
+}
+
+export function computeMonthlyExpensesByCategory(params: {
+  expenses: Expense[];
+  categories?: ExpenseCategory[];
+  month: string; // YYYY-MM
+}): MonthlyExpensesByCategoryReport {
+  const { expenses, categories, month } = params;
+  const catMap = categories ? new Map<number, ExpenseCategory>(categories.map((c) => [c.id, c])) : undefined;
+  const grouped = new Map<number, MonthlyExpenseCategoryRow>();
+
+  for (const e of expenses) {
+    if ((e as any).deleted_at) continue;
+    if (String(e.expense_date || '').slice(0, 7) !== month) continue;
+
+    const amt = round2(Number(e.amount) || 0);
+    const gst = round2(Number(e.gst_amount) || 0);
+    const tot = round2(Number(e.total) || amt + gst);
+    const cat = catMap?.get(e.category_id);
+    const includeInPnl = cat ? Boolean(cat.include_in_pnl) : e.category_include_in_pnl !== 0;
+    const isHidden = cat ? Boolean(cat.is_hidden) : Boolean(e.category_is_hidden);
+
+    let row = grouped.get(e.category_id);
+    if (!row) {
+      row = {
+        categoryId: e.category_id,
+        categoryName: resolveExpenseCategoryName(e, catMap),
+        includeInPnl,
+        isHidden,
+        entryCount: 0,
+        amountBeforeGst: 0,
+        gstAmount: 0,
+        total: 0,
+      };
+      grouped.set(e.category_id, row);
+    }
+
+    row.entryCount += 1;
+    row.amountBeforeGst = round2(row.amountBeforeGst + amt);
+    row.gstAmount = round2(row.gstAmount + gst);
+    row.total = round2(row.total + tot);
+  }
+
+  const rows = Array.from(grouped.values()).sort(
+    (a, b) => b.amountBeforeGst - a.amountBeforeGst || a.categoryName.localeCompare(b.categoryName)
+  );
+
+  let totalEntries = 0;
+  let totalAmountBeforeGst = 0;
+  let totalGstAmount = 0;
+  let totalPaid = 0;
+  let pnlIncludedTotal = 0;
+
+  for (const r of rows) {
+    totalEntries += r.entryCount;
+    totalAmountBeforeGst = round2(totalAmountBeforeGst + r.amountBeforeGst);
+    totalGstAmount = round2(totalGstAmount + r.gstAmount);
+    totalPaid = round2(totalPaid + r.total);
+    if (r.includeInPnl) {
+      pnlIncludedTotal = round2(pnlIncludedTotal + r.amountBeforeGst);
+    }
+  }
+
+  return {
+    month,
+    monthLabel: formatMonthLabel(month),
+    rows,
+    totalEntries,
+    totalAmountBeforeGst,
+    totalGstAmount,
+    totalPaid,
+    pnlIncludedTotal,
+    hasData: totalEntries > 0,
   };
 }
 
@@ -404,12 +550,14 @@ export function computeVendorPayablesAgeing(params: {
   purchases: Purchase[];
   vendors: Vendor[];
   asOfDate: string; // YYYY-MM-DD
+  settings?: Partial<BusinessSettings> | null;
 }): AgeingReport<VendorAgeingRow> {
-  const { purchases, vendors, asOfDate } = params;
+  const { purchases, vendors, asOfDate, settings } = params;
   const vendorById = new Map<number, Vendor>(vendors.map((v) => [v.id, v]));
   const grouped = new Map<number, VendorAgeingRow>();
 
   for (const p of purchases) {
+    if ((p as any).deleted_at) continue;
     if (p.payment_status === 'Paid') continue;
     const vend = vendorById.get(p.vendor_id);
     if (!vend) continue; // excludes soft-deleted vendors
@@ -420,6 +568,7 @@ export function computeVendorPayablesAgeing(params: {
     if (unpaid <= 0) continue;
 
     const days = diffDaysISO(p.purchase_date, asOfDate);
+    const alert = evaluatePurchaseAlert(p, settings, asOfDate);
 
     let row = grouped.get(vend.id);
     if (!row) {
@@ -427,12 +576,16 @@ export function computeVendorPayablesAgeing(params: {
         vendorId: vend.id,
         vendorName: vend.name,
         unpaidBillCount: 0,
+        overdueBillCount: 0,
         ...emptyBuckets(),
       };
       grouped.set(vend.id, row);
     }
 
     row.unpaidBillCount += 1;
+    if (!alert.isPaidOrDeleted && alert.alertLevel === 'overdue') {
+      row.overdueBillCount += 1;
+    }
     addToBucket(row, days, unpaid);
   }
 

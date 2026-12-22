@@ -1,10 +1,19 @@
-import type { Customer, JobOrder, Purchase, Vendor } from '../types.ts';
+import type { BusinessSettings, Customer, JobOrder, Purchase, Vendor } from '../types.ts';
+import { evaluatePurchaseAlert, type PurchaseAlertFilter } from './vendorAlerts.ts';
 
 const round2 = (n: number): number => Math.round((n + Number.EPSILON) * 100) / 100;
 
-export type DatePresetKey = 'this_month' | 'last_month' | 'this_fy' | 'all_time';
+export type DatePresetKey = 'today' | 'this_month' | 'last_month' | 'this_fy' | 'all_time';
 
 export const DATE_PRESETS: Array<{ key: DatePresetKey; label: string }> = [
+  { key: 'this_month', label: 'This month' },
+  { key: 'last_month', label: 'Last month' },
+  { key: 'this_fy', label: 'This financial year' },
+  { key: 'all_time', label: 'All time' },
+];
+
+export const EXPENSE_DATE_PRESETS: Array<{ key: DatePresetKey; label: string }> = [
+  { key: 'today', label: 'Today' },
   { key: 'this_month', label: 'This month' },
   { key: 'last_month', label: 'Last month' },
   { key: 'this_fy', label: 'This financial year' },
@@ -23,6 +32,10 @@ export function getDatePresetRange(
   if (!m) return { fromDate: '', toDate: '' };
   const year = Number(m[1]);
   const month = Number(m[2]);
+
+  if (preset === 'today') {
+    return { fromDate: referenceIsoDate, toDate: referenceIsoDate };
+  }
 
   if (preset === 'this_month') {
     const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
@@ -55,9 +68,10 @@ export function getDatePresetRange(
 export function detectDatePreset(
   fromDate: string,
   toDate: string,
-  referenceIsoDate: string
+  referenceIsoDate: string,
+  presets: Array<{ key: DatePresetKey; label: string }> = DATE_PRESETS
 ): DatePresetKey | null {
-  for (const p of DATE_PRESETS) {
+  for (const p of presets) {
     const range = getDatePresetRange(p.key, referenceIsoDate);
     if (range.fromDate === fromDate && range.toDate === toDate) {
       return p.key;
@@ -148,6 +162,9 @@ export interface PurchaseFilterCriteria {
   fromDate: string;
   toDate: string;
   paymentStatus: 'all' | 'Paid' | 'Unpaid';
+  alertFilter?: PurchaseAlertFilter;
+  alertSettings?: Partial<BusinessSettings> | null;
+  asOfDate?: string;
 }
 
 export interface PurchaseFilteredTotals {
@@ -171,12 +188,21 @@ export function filterPurchases(
   activeVendors?: Vendor[]
 ): Purchase[] {
   const activeVendorIds = activeVendors ? new Set(activeVendors.map((v) => v.id)) : null;
+  const alertFilter = criteria.alertFilter || 'all';
 
   return purchases.filter((p) => {
+    if ((p as any).deleted_at) return false;
     if (activeVendorIds && !activeVendorIds.has(p.vendor_id)) return false;
 
     if (criteria.paymentStatus !== 'all' && p.payment_status !== criteria.paymentStatus) {
       return false;
+    }
+
+    if (alertFilter !== 'all') {
+      const alert = evaluatePurchaseAlert(p, criteria.alertSettings, criteria.asOfDate);
+      if (alert.isPaidOrDeleted || alert.alertLevel !== alertFilter) {
+        return false;
+      }
     }
 
     const dateIso = String(p.purchase_date || '').slice(0, 10);

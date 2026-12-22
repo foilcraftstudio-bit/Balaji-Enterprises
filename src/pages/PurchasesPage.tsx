@@ -5,7 +5,7 @@ import { EmptyState } from '../components/EmptyState.tsx';
 import { Modal } from '../components/Modal.tsx';
 import { TableSkeleton } from '../components/Skeleton.tsx';
 import { useToast } from '../components/ToastProvider.tsx';
-import type { Purchase, UserRole, Vendor } from '../types.ts';
+import type { BusinessSettings, Purchase, UserRole, Vendor } from '../types.ts';
 import { apiFetch } from '../utils/api.ts';
 import { formatDDMMYYYY, formatINR, todayISO } from '../utils/format.ts';
 import {
@@ -15,23 +15,28 @@ import {
   filterPurchases,
   getDatePresetRange,
 } from '../utils/listFilters.ts';
+import { evaluatePurchaseAlert, type PurchaseAlertFilter } from '../utils/vendorAlerts.ts';
 
 const CATEGORIES = ['Paper', 'Foil', 'Ink', 'Plates', 'Job Work', 'Other'];
 
 export function PurchasesPage({
   role,
   onOpenHistory,
+  initialAlertState,
 }: {
   role: UserRole;
   onOpenHistory: (table: string, id: number, label: string) => void;
+  initialAlertState?: { filter: PurchaseAlertFilter; nonce: number };
 }) {
   const [rows, setRows] = useState<Purchase[]>([]);
   const [vendors, setVendors] = useState<Vendor[]>([]);
+  const [settings, setSettings] = useState<BusinessSettings | null>(null);
   const [loading, setLoading] = useState(true);
   const [dataLoaded, setDataLoaded] = useState(false);
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [paymentStatusFilter, setPaymentStatusFilter] = useState<'all' | 'Paid' | 'Unpaid'>('all');
+  const [alertFilter, setAlertFilter] = useState<PurchaseAlertFilter>(initialAlertState?.filter || 'all');
   const [exporting, setExporting] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [editId, setEditId] = useState<number | null>(null);
@@ -56,12 +61,14 @@ export function PurchasesPage({
   const load = async () => {
     if (!dataLoaded) setLoading(true);
     try {
-      const [p, v] = await Promise.all([
+      const [p, v, s] = await Promise.all([
         apiFetch<Purchase[]>('/api/purchases'),
         apiFetch<Vendor[]>('/api/vendors'),
+        apiFetch<BusinessSettings>('/api/settings'),
       ]);
       setRows(p);
       setVendors(v);
+      setSettings(s);
       setDataLoaded(true);
     } catch (err: any) {
       showError(`Failed to load purchases: ${err?.message || 'Error'}`);
@@ -74,6 +81,12 @@ export function PurchasesPage({
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (initialAlertState) {
+      setAlertFilter(initialAlertState.filter);
+    }
+  }, [initialAlertState?.filter, initialAlertState?.nonce]);
 
   const openCreate = () => {
     setEditId(null);
@@ -169,22 +182,30 @@ export function PurchasesPage({
     () => detectDatePreset(fromDate, toDate, today),
     [fromDate, toDate, today]
   );
-  const hasActiveFilters = Boolean(fromDate || toDate || paymentStatusFilter !== 'all');
+  const hasActiveFilters = Boolean(fromDate || toDate || paymentStatusFilter !== 'all' || alertFilter !== 'all');
 
   const clearFilters = () => {
     setFromDate('');
     setToDate('');
     setPaymentStatusFilter('all');
+    setAlertFilter('all');
   };
 
   const filtered = useMemo(
     () =>
       filterPurchases(
         rows,
-        { fromDate, toDate, paymentStatus: paymentStatusFilter },
+        {
+          fromDate,
+          toDate,
+          paymentStatus: paymentStatusFilter,
+          alertFilter,
+          alertSettings: settings,
+          asOfDate: today,
+        },
         dataLoaded ? vendors : undefined
       ),
-    [rows, fromDate, toDate, paymentStatusFilter, dataLoaded, vendors]
+    [rows, fromDate, toDate, paymentStatusFilter, alertFilter, settings, today, dataLoaded, vendors]
   );
 
   const totals = useMemo(() => computePurchasesTotals(filtered), [filtered]);
@@ -290,7 +311,7 @@ export function PurchasesPage({
           )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 items-end">
           <div>
             <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">
               From Date {fromDate ? `(${formatDDMMYYYY(fromDate)})` : ''}
@@ -326,6 +347,19 @@ export function PurchasesPage({
               <option value="all">All</option>
               <option value="Unpaid">Unpaid</option>
               <option value="Paid">Paid</option>
+            </select>
+          </div>
+          <div>
+            <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400 mb-1">Payment Alert</label>
+            <select
+              value={alertFilter}
+              onChange={(e) => setAlertFilter(e.target.value as PurchaseAlertFilter)}
+              aria-label="Payment Alert Filter"
+              className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 border border-slate-300 dark:border-slate-700 rounded-lg"
+            >
+              <option value="all">All</option>
+              <option value="due_soon">Due soon</option>
+              <option value="overdue">Overdue</option>
             </select>
           </div>
         </div>
@@ -393,41 +427,75 @@ export function PurchasesPage({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {filtered.map((p) => (
-                  <tr key={p.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/60">
-                    <td className="px-4 py-3">
-                      <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">{p.bill_no || `#${p.id}`}</div>
-                      <div className="font-mono text-slate-500 dark:text-slate-400">{formatDDMMYYYY(p.purchase_date)}</div>
-                    </td>
-                    <td className="px-4 py-3">
-                      <div className="font-semibold text-slate-900 dark:text-slate-100">{p.vendor_name}</div>
-                      <div className="text-slate-700 dark:text-slate-300">{p.item} <span className="text-slate-400">({p.category})</span></div>
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono">{p.quantity} × {formatINR(p.rate)}</td>
-                    <td className="px-4 py-3 text-right font-mono">{formatINR(p.gst_amount)} ({p.gst_percent}%)</td>
-                    <td className="px-4 py-3 text-right font-mono font-semibold text-slate-900 dark:text-slate-100">{formatINR(p.total)}</td>
-                    <td className="px-4 py-3">
-                      <span className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${p.payment_status === 'Paid' ? 'bg-green-700 text-white' : 'bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-200'}`}>
-                        {p.payment_status}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3 text-right">
-                      <div className="inline-flex items-center gap-1">
-                        <button type="button" onClick={() => onOpenHistory('purchases', p.id, p.bill_no || p.item)} className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded" title="Change History">
-                          <History className="w-3.5 h-3.5" />
-                        </button>
-                        <button type="button" onClick={() => openEdit(p)} className="p-1.5 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950 rounded" title="Edit">
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                        {role === 'Admin' && (
-                          <button type="button" onClick={() => handleDelete(p)} className="p-1.5 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950 rounded" title="Soft Delete">
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                {filtered.map((p) => {
+                  const alertInfo = evaluatePurchaseAlert(p, settings, today);
+                  const isPartPaid = !alertInfo.isPaidOrDeleted && (Number(p.paid_against_bill) || 0) > 0;
+                  return (
+                    <tr key={p.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/60">
+                      <td className="px-4 py-3">
+                        <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">{p.bill_no || `#${p.id}`}</div>
+                        <div className="font-mono text-slate-500 dark:text-slate-400">{formatDDMMYYYY(p.purchase_date)}</div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="font-semibold text-slate-900 dark:text-slate-100">{p.vendor_name}</div>
+                        <div className="text-slate-700 dark:text-slate-300">{p.item} <span className="text-slate-400">({p.category})</span></div>
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono">{p.quantity} × {formatINR(p.rate)}</td>
+                      <td className="px-4 py-3 text-right font-mono">{formatINR(p.gst_amount)} ({p.gst_percent}%)</td>
+                      <td className="px-4 py-3 text-right font-mono">
+                        <div className="font-semibold text-slate-900 dark:text-slate-100">{formatINR(p.total)}</div>
+                        {isPartPaid && (
+                          <div className="text-[11px] text-rose-700 dark:text-rose-400">
+                            Bal: {formatINR(alertInfo.unpaidBalance)}
+                          </div>
                         )}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="px-4 py-3">
+                        {alertInfo.isPaidOrDeleted ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-green-700 text-white">
+                            Paid
+                          </span>
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-800 dark:bg-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-700">
+                              Unpaid · {alertInfo.daysSinceBill} {alertInfo.daysSinceBill === 1 ? 'day' : 'days'}
+                            </span>
+                            {alertInfo.alertLevel === 'due_soon' && (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-900 border border-amber-300 dark:bg-amber-950/80 dark:text-amber-200 dark:border-amber-700">
+                                Due soon
+                              </span>
+                            )}
+                            {alertInfo.alertLevel === 'overdue' && (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-100 text-red-900 border border-red-300 dark:bg-red-950/80 dark:text-red-200 dark:border-red-700">
+                                Overdue
+                              </span>
+                            )}
+                            {alertInfo.gstCreditAtRisk && (
+                              <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-red-700 text-white dark:bg-red-800">
+                                GST credit at risk (180-day rule)
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <div className="inline-flex items-center gap-1">
+                          <button type="button" onClick={() => onOpenHistory('purchases', p.id, p.bill_no || p.item)} className="p-1.5 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 rounded" title="Change History">
+                            <History className="w-3.5 h-3.5" />
+                          </button>
+                          <button type="button" onClick={() => openEdit(p)} className="p-1.5 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950 rounded" title="Edit">
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                          {role === 'Admin' && (
+                            <button type="button" onClick={() => handleDelete(p)} className="p-1.5 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950 rounded" title="Soft Delete">
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

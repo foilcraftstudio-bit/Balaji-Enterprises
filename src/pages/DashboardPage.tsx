@@ -1,11 +1,14 @@
-import { useEffect, useState } from 'react';
-import { CheckCircle2, Clock, IndianRupee, TrendingUp } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { AlertTriangle, Boxes, CalendarClock, CheckCircle2, Clock, IndianRupee, Receipt, TrendingUp } from 'lucide-react';
 import { CardsSkeleton, TableSkeleton } from '../components/Skeleton.tsx';
 import { StatusBadge } from '../components/StatusBadge.tsx';
 import { useToast } from '../components/ToastProvider.tsx';
-import type { Customer, FollowUp, PageKey, Vendor } from '../types.ts';
+import type { BusinessSettings, Customer, Expense, ExpenseTemplate, FollowUp, PageKey, Purchase, StockItem, Vendor } from '../types.ts';
 import { apiFetch } from '../utils/api.ts';
-import { formatDDMMYYYY, formatINR, formatMonthLabel } from '../utils/format.ts';
+import { summarizeCurrentMonthExpenses } from '../utils/expenses.ts';
+import { formatDDMMYYYY, formatINR, formatMonthLabel, todayISO } from '../utils/format.ts';
+import { summarizeStockAlerts, type StockStatusFilter } from '../utils/stock.ts';
+import { summarizeVendorAlerts, type PurchaseAlertFilter } from '../utils/vendorAlerts.ts';
 
 interface DashboardResponse {
   summary: {
@@ -42,7 +45,15 @@ interface DashboardResponse {
   availableYears: string[];
 }
 
-export function DashboardPage({ onNavigate }: { onNavigate: (p: PageKey) => void }) {
+export function DashboardPage({
+  onNavigate,
+  onOpenPurchasesAlert,
+  onOpenStockStatus,
+}: {
+  onNavigate: (p: PageKey) => void;
+  onOpenPurchasesAlert?: (filter: PurchaseAlertFilter) => void;
+  onOpenStockStatus?: (status: StockStatusFilter) => void;
+}) {
   const [month, setMonth] = useState('all');
   const [year, setYear] = useState('all');
   const [customerId, setCustomerId] = useState('all');
@@ -50,6 +61,11 @@ export function DashboardPage({ onNavigate }: { onNavigate: (p: PageKey) => void
 
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [vendors, setVendors] = useState<Vendor[]>([]);
+  const [purchases, setPurchases] = useState<Purchase[]>([]);
+  const [expenses, setExpenses] = useState<Expense[]>([]);
+  const [expenseTemplates, setExpenseTemplates] = useState<ExpenseTemplate[]>([]);
+  const [stockItems, setStockItems] = useState<StockItem[]>([]);
+  const [settings, setSettings] = useState<BusinessSettings | null>(null);
   const [data, setData] = useState<DashboardResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const { showSuccess, showError } = useToast();
@@ -57,8 +73,22 @@ export function DashboardPage({ onNavigate }: { onNavigate: (p: PageKey) => void
   const loadDashboard = () => {
     setLoading(true);
     const qs = new URLSearchParams({ month, year, customerId, vendorId });
-    apiFetch<DashboardResponse>(`/api/dashboard?${qs.toString()}`)
-      .then(setData)
+    Promise.all([
+      apiFetch<DashboardResponse>(`/api/dashboard?${qs.toString()}`),
+      apiFetch<Purchase[]>('/api/purchases'),
+      apiFetch<BusinessSettings>('/api/settings'),
+      apiFetch<Expense[]>('/api/expenses'),
+      apiFetch<ExpenseTemplate[]>('/api/expense-templates'),
+      apiFetch<StockItem[]>('/api/stock-items'),
+    ])
+      .then(([dash, pur, setRes, expRes, tplRes, stRes]) => {
+        setData(dash);
+        setPurchases(pur);
+        setSettings(setRes);
+        setExpenses(expRes);
+        setExpenseTemplates(tplRes);
+        setStockItems(stRes);
+      })
       .catch((err: any) => showError(`Failed to load dashboard: ${err?.message || 'Error'}`))
       .finally(() => setLoading(false));
   };
@@ -88,6 +118,28 @@ export function DashboardPage({ onNavigate }: { onNavigate: (p: PageKey) => void
   };
 
   const s = data?.summary;
+  const today = todayISO();
+  const vendorAlerts = useMemo(
+    () =>
+      summarizeVendorAlerts({
+        purchases,
+        vendors,
+        settings,
+        asOfDate: today,
+        vendorId: vendorId !== 'all' ? Number(vendorId) : null,
+      }),
+    [purchases, vendors, settings, vendorId, today]
+  );
+  const expenseSummary = useMemo(
+    () =>
+      summarizeCurrentMonthExpenses({
+        expenses,
+        templates: expenseTemplates,
+        asOfDate: today,
+      }),
+    [expenses, expenseTemplates, today]
+  );
+  const stockAlerts = useMemo(() => summarizeStockAlerts(stockItems), [stockItems]);
   const maxBar = Math.max(
     1,
     ...(data?.monthlySeries || []).flatMap((m) => [m.sales, m.purchases])
@@ -210,6 +262,145 @@ export function DashboardPage({ onNavigate }: { onNavigate: (p: PageKey) => void
               <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Pending Payables</div>
               <div className="text-xl font-bold text-rose-700 dark:text-rose-400 mt-1">{formatINR(s.pendingPayables)}</div>
               <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">All-time balance owed to vendors</div>
+            </div>
+          </div>
+
+          {/* Vendor Payment Alerts, Monthly Expenses & Low Stock Row */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3.5">
+            <button
+              type="button"
+              onClick={() => (onOpenPurchasesAlert ? onOpenPurchasesAlert('due_soon') : onNavigate('purchases'))}
+              className="text-left bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/80 hover:border-amber-400 dark:hover:border-amber-600 rounded-xl p-4 transition-colors"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-amber-900 dark:text-amber-200">
+                  Vendor bills due soon
+                </span>
+                <Clock className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
+              </div>
+              <div className="mt-1.5 flex items-baseline justify-between gap-3">
+                <span className="text-xl font-bold font-mono text-amber-900 dark:text-amber-200">
+                  {formatINR(vendorAlerts.dueSoonBalance)}
+                </span>
+                <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 dark:bg-amber-900/60 dark:text-amber-100">
+                  {vendorAlerts.dueSoonCount} {vendorAlerts.dueSoonCount === 1 ? 'bill' : 'bills'}
+                </span>
+              </div>
+              <div className="text-[11px] text-amber-800/80 dark:text-amber-300/80 mt-1">
+                Click to view due-soon bills in Purchases →
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => (onOpenPurchasesAlert ? onOpenPurchasesAlert('overdue') : onNavigate('purchases'))}
+              className="text-left bg-red-50/70 dark:bg-red-950/30 border border-red-200 dark:border-red-800/80 hover:border-red-400 dark:hover:border-red-600 rounded-xl p-4 transition-colors"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-red-900 dark:text-red-200">
+                  Vendor bills overdue
+                </span>
+                <AlertTriangle className="w-4 h-4 text-red-700 dark:text-red-400 shrink-0" />
+              </div>
+              <div className="mt-1.5 flex items-baseline justify-between gap-3">
+                <span className="text-xl font-bold font-mono text-red-900 dark:text-red-200">
+                  {formatINR(vendorAlerts.overdueBalance)}
+                </span>
+                <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-red-100 text-red-900 dark:bg-red-900/60 dark:text-red-100">
+                  {vendorAlerts.overdueCount} {vendorAlerts.overdueCount === 1 ? 'bill' : 'bills'}
+                </span>
+              </div>
+              <div className="text-[11px] text-red-800/80 dark:text-red-300/80 mt-1">
+                Click to view overdue bills in Purchases →
+                {vendorAlerts.creditRiskCount > 0 ? ` · ${vendorAlerts.creditRiskCount} GST credit at risk` : ''}
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onNavigate('expenses')}
+              className="text-left bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 hover:border-indigo-400 dark:hover:border-indigo-600 rounded-xl p-4 transition-colors"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  This month&apos;s expenses
+                </span>
+                <Receipt className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+              </div>
+              <div className="mt-1.5 flex items-baseline justify-between gap-3">
+                <span className="text-xl font-bold font-mono text-slate-900 dark:text-slate-100">
+                  {formatINR(expenseSummary.totalSpent)}
+                </span>
+                <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-slate-100 text-slate-800 dark:bg-slate-800 dark:text-slate-200">
+                  {expenseSummary.count} {expenseSummary.count === 1 ? 'entry' : 'entries'}
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                {formatMonthLabel(expenseSummary.month)} · Pre-GST {formatINR(expenseSummary.amountBeforeGst)} →
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onNavigate('expenses')}
+              className="text-left bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800/80 hover:border-indigo-400 dark:hover:border-indigo-600 rounded-xl p-4 transition-colors"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-indigo-900 dark:text-indigo-200">
+                  Recurring due this month
+                </span>
+                <CalendarClock className="w-4 h-4 text-indigo-700 dark:text-indigo-400 shrink-0" />
+              </div>
+              <div className="mt-1.5 flex items-baseline justify-between gap-3">
+                <span className="text-xl font-bold font-mono text-indigo-900 dark:text-indigo-200">
+                  {expenseSummary.dueTemplateCount}
+                </span>
+                <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-900 dark:bg-indigo-900/60 dark:text-indigo-100">
+                  {expenseSummary.dueTemplateCount === 1 ? 'item due' : 'items due'}
+                </span>
+              </div>
+              <div className="text-[11px] text-indigo-800/80 dark:text-indigo-300/80 mt-1">
+                {expenseSummary.dueTemplateCount > 0
+                  ? 'Click to record pending fixed expenses →'
+                  : 'All recurring expenses recorded for this month'}
+              </div>
+            </button>
+
+            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-col justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => (onOpenStockStatus ? onOpenStockStatus('low_or_out') : onNavigate('stock'))}
+                className="text-left group"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 group-hover:text-indigo-700 dark:group-hover:text-indigo-300">
+                    Low stock items
+                  </span>
+                  <Boxes className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+                </div>
+                <div className="mt-1.5 flex items-baseline justify-between gap-3">
+                  <span
+                    className={`text-xl font-bold font-mono ${
+                      stockAlerts.lowOrOutCount > 0
+                        ? 'text-rose-700 dark:text-rose-400'
+                        : 'text-emerald-700 dark:text-emerald-400'
+                    }`}
+                  >
+                    {stockAlerts.lowOrOutCount}
+                  </span>
+                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                    {stockAlerts.lowStockCount} low · {stockAlerts.outOfStockCount} out
+                  </span>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => (onOpenStockStatus ? onOpenStockStatus('no_reorder') : onNavigate('stock'))}
+                className="text-left pt-1.5 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-300 hover:text-indigo-700 dark:hover:text-indigo-300 hover:underline"
+              >
+                Items without a reorder level: <strong className="font-mono">{stockAlerts.noReorderLevelCount}</strong> →
+              </button>
             </div>
           </div>
 
